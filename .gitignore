@@ -48,3 +48,6 @@ build/
 *.pfx
 application-local.yaml
 !integration-tests/src/test/resources/tls/server.key
+
+### Local financial reconciliation reports ###
+/output/financial-cutover/
