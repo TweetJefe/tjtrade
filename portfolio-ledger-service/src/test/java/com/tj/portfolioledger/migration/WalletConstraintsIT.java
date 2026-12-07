@@ -72,7 +72,7 @@ class WalletConstraintsIT {
         migrate("portfolio-ledger-service", 0);
         migrate("portfolio-ledger-service", 0);
 
-        assertEquals(10, appliedChangesets());
+        assertEquals(11, appliedChangesets());
         assertEquals(new BigDecimal("12.34567890"), balance("available"));
         assertEquals(new BigDecimal("0.00000001"), balance("locked"));
         assertEquals(2, jdbc.queryForObject("""
@@ -99,7 +99,7 @@ class WalletConstraintsIT {
         // Explicit fixture repair is not part of the migration.
         jdbc.update("update wallet_balances set " + column + " = 1");
         migrate("portfolio-ledger-service", 0);
-        assertEquals(10, appliedChangesets());
+        assertEquals(11, appliedChangesets());
     }
 
     @ParameterizedTest

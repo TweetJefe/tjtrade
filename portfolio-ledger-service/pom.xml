@@ -112,6 +112,7 @@
                                         <file name="src/main/resources/db/changelog/outbox.sql"/>
                                         <file name="src/main/resources/db/changelog/outbox_publish_cursor.sql"/>
                                         <file name="src/main/resources/db/changelog/wallet-financial-constraints.sql"/>
+                                        <file name="src/main/resources/db/changelog/wallet-operation.sql"/>
                                     </filelist>
                                 </concat>
                                 <!-- Match PostgreSQL's implicit FK name in the offline DDL simulation. -->
@@ -151,7 +152,7 @@
                     <generator>
                         <database>
                             <name>org.jooq.meta.extensions.ddl.DDLDatabase</name>
-                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor</includes>
+                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor|wallet_operation</includes>
                             <forcedTypes>
                                 <forcedType>
                                     <name>JSONB</name>

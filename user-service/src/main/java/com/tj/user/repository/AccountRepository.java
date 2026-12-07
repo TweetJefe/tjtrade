@@ -1,14 +1,10 @@
 package com.tj.user.repository;
 
-import com.tj.user.exception.AccountNotFoundException;
-import com.tj.user.exception.InsufficientFundsException;
-import com.tj.user.jooq.tables.records.AccountsRecord;
 import com.tj.user.model.Account;
 import lombok.RequiredArgsConstructor;
 import org.jooq.DSLContext;
 import org.springframework.stereotype.Repository;
 
-import javax.naming.InsufficientResourcesException;
 
 import static com.tj.user.jooq.Tables.ACCOUNTS;
 import java.math.BigDecimal;
@@ -62,37 +58,6 @@ public class AccountRepository {
                 .from(ACCOUNTS)
                 .where(ACCOUNTS.ID.eq(accountId))
                 .fetchOptionalInto(BigDecimal.class);
-    }
-
-    public Optional<Account> depositFunds(UUID accountId, BigDecimal amount) {
-        var record = dsl.update(ACCOUNTS)
-                .set(ACCOUNTS.BALANCE, ACCOUNTS.BALANCE.add(amount))
-                .set(ACCOUNTS.UPDATED_AT, OffsetDateTime.now())
-                .where(ACCOUNTS.ID.eq(accountId))
-                .returning()
-                .fetchOne();
-        return Optional.ofNullable(record != null ? record.into(Account.class) : null);
-    }
-
-    public Optional<Account> withdrawFunds(UUID accountId, BigDecimal amount) {
-        AccountsRecord record = dsl.selectFrom(ACCOUNTS)
-                .where(ACCOUNTS.ID.eq(accountId))
-                .forUpdate()
-                .fetchOne();
-
-        if(record == null){
-            throw new AccountNotFoundException("Account not found");
-        }
-
-        if(record.getBalance().compareTo(amount) < 0){
-            throw new InsufficientFundsException("Not enough money");
-        }
-
-        record.setBalance(record.getBalance().subtract(amount));
-        record.setUpdatedAt(OffsetDateTime.now());
-        record.store();
-
-        return Optional.of(record.into(Account.class));
     }
 
     public Optional<Account> unreserveFunds(UUID userId, String currency, BigDecimal amount) {

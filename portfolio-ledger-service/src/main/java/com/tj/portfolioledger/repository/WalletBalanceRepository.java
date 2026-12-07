@@ -2,6 +2,7 @@ package com.tj.portfolioledger.repository;
 
 import com.tj.portfolioledger.dto.response.WalletResponses;
 import com.tj.portfolioledger.enums.WalletAsset;
+import com.tj.portfolioledger.exception.WalletException;
 import com.tj.portfolioledger.jooq.tables.records.WalletBalancesRecord;
 import lombok.RequiredArgsConstructor;
 import org.jooq.DSLContext;
@@ -62,6 +63,35 @@ public class WalletBalanceRepository {
         } catch (IllegalArgumentException exception) {
             throw new IllegalStateException("Stored wallet violates the wallet contract", exception);
         }
+    }
+
+    public WalletResponses.WalletResponse findOwnedWalletForUpdate(UUID userId, UUID walletId) {
+        return dsl.selectFrom(WALLET_BALANCES)
+                .where(WALLET_BALANCES.ID.eq(walletId))
+                .and(WALLET_BALANCES.USER_ID.eq(userId))
+                .forUpdate()
+                .fetchOptional(this::wallet)
+                .orElseThrow(() -> new WalletException(WalletException.Reason.WALLET_NOT_FOUND));
+    }
+
+    public Optional<WalletResponses.WalletResponse> depositAvailable(UUID walletId, BigDecimal amount) {
+        return dsl.update(WALLET_BALANCES)
+                .set(WALLET_BALANCES.AVAILABLE, WALLET_BALANCES.AVAILABLE.plus(amount))
+                .set(WALLET_BALANCES.UPDATED_AT, OffsetDateTime.now(ZoneOffset.UTC))
+                .where(WALLET_BALANCES.ID.eq(walletId))
+                .and(WALLET_BALANCES.AVAILABLE.lt(new BigDecimal("100000000000000000000").subtract(amount)))
+                .returning()
+                .fetchOptional(this::wallet);
+    }
+
+    public Optional<WalletResponses.WalletResponse> withdrawAvailable(UUID walletId, BigDecimal amount) {
+        return dsl.update(WALLET_BALANCES)
+                .set(WALLET_BALANCES.AVAILABLE, WALLET_BALANCES.AVAILABLE.minus(amount))
+                .set(WALLET_BALANCES.UPDATED_AT, OffsetDateTime.now(ZoneOffset.UTC))
+                .where(WALLET_BALANCES.ID.eq(walletId))
+                .and(WALLET_BALANCES.AVAILABLE.ge(amount))
+                .returning()
+                .fetchOptional(this::wallet);
     }
 
     public Optional<BigDecimal> lockFunds(UUID userId, String asset, BigDecimal amountToLock) {

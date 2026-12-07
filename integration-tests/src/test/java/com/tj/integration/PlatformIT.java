@@ -126,6 +126,7 @@ class PlatformIT {
         }
         if (module.equals("portfolio-ledger-service")) {
             command.add("--spring.grpc.client.channel.user-service.target=static://localhost:" + userGrpc);
+            command.add("--tjtrade.wallet.simulator-enabled=true");
         }
         if (module.equals("order-risk-service")) {
             command.add("--spring.profiles.active=tls");
@@ -207,7 +208,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(12, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(13, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -486,6 +487,83 @@ class PlatformIT {
              var statement = connection.prepareStatement("select count(*) from wallet_balances where user_id = ?")) {
             statement.setObject(1, userId);
             try (var rows = statement.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+    }
+
+    @Test
+    void simulatedFundingIsAuthenticatedIdempotentAndSurvivesLedgerRestart() throws Exception {
+        UUID userId = createUser();
+        String token = walletToken(userId.toString(), Instant.now().plusSeconds(600));
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        var created = walletHttp("api-gateway", "POST", "", token, "{\"currency\":\"USDT\"}");
+        assertEquals(201, created.statusCode(), created.body());
+        String walletId = mapper.readTree(created.body()).get("walletId").asString();
+        UUID operationId = UUID.randomUUID();
+        String body = "{\"operationId\":\"" + operationId + "\",\"amount\":\"12.34567890\"}";
+        String suffix = "/" + walletId + "/simulated-deposits";
+        var first = walletHttp("api-gateway", "POST", suffix, token, body);
+        assertEquals(200, first.statusCode(), first.body());
+        assertEquals("APPLIED", mapper.readTree(first.body()).get("outcome").asString());
+        assertEquals("12.34567890", mapper.readTree(first.body()).get("wallet").get("available").asString());
+        assertEquals(409, walletHttp("portfolio-ledger-service", "POST", suffix, token, body.replace("12.34567890", "13")).statusCode());
+        assertEquals(401, walletHttp("portfolio-ledger-service", "POST", suffix, null, body).statusCode());
+        String otherToken = walletToken(createUser().toString(), Instant.now().plusSeconds(300));
+        assertEquals(404, walletHttp("api-gateway", "POST", suffix, otherToken, body).statusCode());
+
+        for (String invalid : List.of("{}", body.replace("12.34567890", "0"), body.replace("12.34567890", "0.000000001"),
+                body.substring(0, body.length() - 1) + ",\"initiatorId\":\"" + userId + "\"}")) {
+            assertEquals(400, walletHttp("portfolio-ledger-service", "POST", suffix, token, invalid).statusCode());
+        }
+
+        UUID withdrawId = UUID.randomUUID();
+        String withdrawal = "{\"operationId\":\"" + withdrawId + "\",\"amount\":\"2\"}";
+        var debit = walletHttp("api-gateway", "POST", "/" + walletId + "/simulated-withdrawals", token, withdrawal);
+        assertEquals(200, debit.statusCode(), debit.body());
+        assertEquals("10.34567890", mapper.readTree(debit.body()).get("wallet").get("available").asString());
+        var old = APPS.get("portfolio-ledger-service");
+        old.destroy();
+        if (!old.waitFor(10, TimeUnit.SECONDS)) { old.destroyForcibly().waitFor(); }
+        startApp("portfolio-ledger-service");
+        // The gateway still holds the previous ledger port; direct retry verifies durable replay.
+        var replay = walletHttp("portfolio-ledger-service", "POST", suffix, token, body);
+        assertEquals(200, replay.statusCode(), replay.body());
+        assertEquals(mapper.readTree(first.body()), mapper.readTree(replay.body()));
+        assertEquals("10.34567890", mapper.readTree(walletHttp("portfolio-ledger-service", "GET", "/" + walletId, token, null).body()).get("available").asString());
+        var oldGateway = APPS.get("api-gateway");
+        oldGateway.destroy();
+        if (!oldGateway.waitFor(10, TimeUnit.SECONDS)) { oldGateway.destroyForcibly().waitFor(); }
+        startApp("api-gateway");
+    }
+
+    @Test
+    void legacyAccountFundingReturnsGoneWithoutChangingBalances() throws Exception {
+        UUID userId = createUser();
+        UUID accountId = UUID.randomUUID();
+
+        try (var connection = databaseConnection();
+             var statement = connection.prepareStatement("insert into accounts (id, user_id, currency, balance) values (?, ?, 'USDT', 10)")) {
+            statement.setObject(1, accountId);
+            statement.setObject(2, userId);
+            statement.executeUpdate();
+        }
+
+        for (String action : List.of("deposit", "withdraw")) {
+            var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get("user-service") + "/api/v1/accounts/" + accountId + "/" + action))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Content-Type", "application/json")
+                    .method("PATCH", HttpRequest.BodyPublishers.ofString("{\"amount\":100}"))
+                    .build();
+            var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            assertEquals(410, response.statusCode(), response.body());
+            assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+        }
+
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement("select balance from accounts where id = ?")) {
+            statement.setObject(1, accountId);
+            try (var rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(new BigDecimal("10.00000000"), rows.getBigDecimal(1));
+            }
         }
     }
 

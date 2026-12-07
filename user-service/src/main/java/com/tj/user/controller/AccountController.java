@@ -1,14 +1,12 @@
 package com.tj.user.controller;
 
-import com.google.api.Http;
 import com.tj.common.dto.AccountDTO;
 import com.tj.user.dto.CreateAccountRequest;
-import com.tj.user.dto.DepositRequest;
-import com.tj.user.dto.WithdrawalRequest;
 import com.tj.user.service.AccountService;
-import com.tj.user.service.UserService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -19,7 +17,6 @@ import java.util.UUID;
 @RequestMapping("/api/v1/accounts")
 @RequiredArgsConstructor
 public class AccountController {
-    private final UserService userService;
     private final AccountService accountService;
 
     @PostMapping("")
@@ -45,21 +42,14 @@ public class AccountController {
         return ResponseEntity.ok(balance);
     }
 
-    @PatchMapping("/{accountId}/deposit")
-    public ResponseEntity<AccountDTO> depositFunds(
-            @PathVariable UUID accountId,
-            @RequestBody DepositRequest request
-    ){
-        AccountDTO updatedAccount = accountService.depositFunds(accountId, request.amount());
-        return ResponseEntity.status(HttpStatus.OK).body(updatedAccount);
-    }
+    @PatchMapping({"/{accountId}/deposit", "/{accountId}/withdraw"})
+    public ResponseEntity<ProblemDetail> retiredFunding(@PathVariable UUID accountId) {
+        var problem = ProblemDetail.forStatusAndDetail(HttpStatus.GONE,
+                "Account funding has moved to the ledger wallet simulator API. Use a wallet ID and a stable operation ID.");
+        problem.setTitle("Legacy account funding retired");
 
-    @PatchMapping("/{accountId}/withdraw")
-    public ResponseEntity<AccountDTO> withdrawFunds(
-            @PathVariable UUID accountId,
-            @RequestBody WithdrawalRequest request
-    ){
-        AccountDTO updatedAccount = accountService.withdrawFunds(accountId, request);
-        return ResponseEntity.status(HttpStatus.OK).body(updatedAccount);
+        return ResponseEntity.status(HttpStatus.GONE)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
     }
 }

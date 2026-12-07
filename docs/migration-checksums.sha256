@@ -6,3 +6,4 @@ c93021793cf6b3a081b1b0502e69be0c982ebbaeff24b38cf5c8c02a356f59bd  portfolio-ledg
 4e2a03a9af567d2a9dfbfcac63c6200960fdc47232beba2e4a4ad351cfbec13d  matching-engine-service/src/main/resources/db/changelog/durable-matching.sql
 def2f15722595b21fc669d1011b543560c7f475d399433ac91b2954698e63bde  portfolio-ledger-service/src/main/resources/db/changelog/wallet-financial-constraints.sql
 f3c8b1dd4c278ad95f686cccbd17b85c65f4a96316a869f642b49bd447e45c55  user-service/src/main/resources/db/changelog/account-history.sql
+3591cd139e92d94e74f7d754bbd0eb7a0e840500ad0a706c7767a7cb32f6796b  portfolio-ledger-service/src/main/resources/db/changelog/wallet-operation.sql

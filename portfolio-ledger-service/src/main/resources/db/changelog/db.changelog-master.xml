@@ -10,4 +10,5 @@
     <include file="outbox_publish_cursor.sql" relativeToChangelogFile="true"/>
     <include file="wallet-financial-constraints.sql" relativeToChangelogFile="true"/>
 
+    <include file="wallet-operation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>
