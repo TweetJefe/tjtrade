@@ -233,7 +233,9 @@ class PlatformIT {
                     if (!name.startsWith("databasechangelog") && !name.startsWith("matching_")) { actualTables.add(name); }
                 }
             }
-            assertEquals(tables.keySet(), actualTables, "Codegen inputs must cover the migration history");
+            assertTrue(actualTables.remove("accounts"), "Archived accounts must remain available for reconciliation");
+            assertFalse(tables.containsKey("accounts"), "Runtime jOOQ models must exclude archived accounts");
+            assertEquals(tables.keySet(), actualTables, "Codegen inputs must cover active application tables");
             for (var table : tables.values()) {
                 var columns = new java.util.HashSet<String>();
                 try (var metadata = connection.getMetaData().getColumns(null, "public", table.getName(), "%")) {
@@ -547,7 +549,7 @@ class PlatformIT {
     }
 
     @Test
-    void legacyAccountFundingReturnsGoneWithoutChangingBalances() throws Exception {
+    void userServiceHasNoAccountFundingEndpointsAndPreservesArchivedBalances() throws Exception {
         UUID userId = createUser();
         UUID accountId = UUID.randomUUID();
 
@@ -565,8 +567,7 @@ class PlatformIT {
                     .method("PATCH", HttpRequest.BodyPublishers.ofString("{\"amount\":100}"))
                     .build();
             var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-            assertEquals(410, response.statusCode(), response.body());
-            assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+            assertEquals(404, response.statusCode(), response.body());
         }
 
         try (var connection = databaseConnection(); var statement = connection.prepareStatement("select balance from accounts where id = ?")) {
@@ -737,9 +738,13 @@ class PlatformIT {
         for (String module : List.of("api-gateway", "portfolio-ledger-service", "user-service")) {
             for (String[] operation : requests) {
                 var response = accountHttp(module, operation[0], operation[1], token);
-                assertEquals(410, response.statusCode(), response.body());
-                assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
-                assertTrue(response.body().contains("/api/v1/wallets"));
+                if (module.equals("user-service")) {
+                    assertEquals(404, response.statusCode(), response.body());
+                } else {
+                    assertEquals(410, response.statusCode(), response.body());
+                    assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+                    assertTrue(response.body().contains("/api/v1/wallets"));
+                }
             }
         }
         assertEquals(401, accountHttp("portfolio-ledger-service", "GET", "/" + accountId + "/balance", null).statusCode());
