@@ -4,11 +4,9 @@ import com.tj.common.dto.OrderDTO;
 import com.tj.common.enums.OrderSide;
 import com.tj.common.enums.OrderStatus;
 import com.tj.common.enums.OrderType;
-import com.tj.portfolioledger.command.ReserveFundsCommand;
 import com.tj.portfolioledger.model.Order;
 import lombok.RequiredArgsConstructor;
 import org.jooq.DSLContext;
-import org.jooq.Select;
 import org.springframework.stereotype.Repository;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -23,23 +21,6 @@ import static com.tj.portfolioledger.jooq.Tables.ORDERS;
 @RequiredArgsConstructor
 public class OrderRepository {
     private final DSLContext dsl;
-
-    public void insertIntoOrders(Order order){
-        OffsetDateTime time = OffsetDateTime.ofInstant(order.getCreatedAt(), ZoneOffset.UTC);
-        dsl.insertInto(ORDERS)
-                .set(ORDERS.ID, order.getId())
-                .set(ORDERS.USER_ID, order.getUserId())
-                .set(ORDERS.SYMBOL, order.getSymbol())
-                .set(ORDERS.SIDE, order.getSide().name())
-                .set(ORDERS.TYPE, order.getType().name())
-                .set(ORDERS.PRICE, order.getPrice())
-                .set(ORDERS.QUANTITY, order.getQuantity())
-                .set(ORDERS.FILLED_QUANTITY, BigDecimal.ZERO)
-                .set(ORDERS.STATUS, OrderStatus.NEW.name())
-                .set(ORDERS.CREATED_AT, time)
-                .set(ORDERS.UPDATED_AT, time)
-                .execute();
-    }
 
     public List<OrderDTO> getOrdersByUserId(UUID userId){
         return dsl.selectFrom(ORDERS)

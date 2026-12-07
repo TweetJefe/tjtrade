@@ -801,6 +801,102 @@ class PlatformIT {
                 HttpResponse.BodyHandlers.ofString());
     }
 
+    @Test
+    void legacyKafkaMessagesCannotReserveReleaseOrSettleFunds() throws Exception {
+        UUID buyer = createUser();
+        UUID seller = createUser();
+        UUID buyOrder = UUID.randomUUID();
+        UUID sellOrder = UUID.randomUUID();
+        UUID strayOrder = UUID.randomUUID();
+        UUID tradeId = UUID.randomUUID();
+        try (var connection = databaseConnection()) {
+            try (var statement = connection.prepareStatement("""
+                    insert into accounts (user_id, currency, balance, reserved_balance)
+                    values (?, 'USDT', 1000, 100), (?, 'BTC', 0, 0),
+                           (?, 'BTC', 0, 1), (?, 'USDT', 0, 0)
+                    """)) {
+                statement.setObject(1, buyer); statement.setObject(2, buyer);
+                statement.setObject(3, seller); statement.setObject(4, seller); statement.executeUpdate();
+            }
+            try (var statement = connection.prepareStatement("""
+                    insert into wallet_balances (user_id, currency, available, locked)
+                    values (?, 'USDT', 1000, 100), (?, 'BTC', 0, 0),
+                           (?, 'BTC', 0, 1), (?, 'USDT', 0, 0)
+                    """)) {
+                statement.setObject(1, buyer); statement.setObject(2, buyer);
+                statement.setObject(3, seller); statement.setObject(4, seller); statement.executeUpdate();
+            }
+            try (var statement = connection.prepareStatement("""
+                    insert into orders (id, user_id, symbol, side, type, price, quantity)
+                    values (?, ?, 'BTC_USDT', 'BUY', 'LIMIT', 100, 1),
+                           (?, ?, 'BTC_USDT', 'SELL', 'LIMIT', 100, 1)
+                    """)) {
+                statement.setObject(1, buyOrder); statement.setObject(2, buyer);
+                statement.setObject(3, sellOrder); statement.setObject(4, seller); statement.executeUpdate();
+            }
+            try (var statement = connection.prepareStatement("""
+                    insert into fund_reservation (order_id, user_id, asset, amount, remaining_amount)
+                    values (?, ?, 'USDT', 100, 100), (?, ?, 'BTC', 1, 1)
+                    """)) {
+                statement.setObject(1, buyOrder); statement.setObject(2, buyer);
+                statement.setObject(3, sellOrder); statement.setObject(4, seller); statement.executeUpdate();
+            }
+        }
+        var original = legacyFinancialState(buyer, seller);
+        try (var admin = org.apache.kafka.clients.admin.Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            var names = admin.listTopics().names().get(10, TimeUnit.SECONDS);
+            var topics = new ArrayList<org.apache.kafka.clients.admin.NewTopic>();
+            for (String topic : List.of("orders-topic", "trades-topic")) {
+                if (!names.contains(topic)) { topics.add(new org.apache.kafka.clients.admin.NewTopic(topic, 1, (short) 1)); }
+            }
+            if (!topics.isEmpty()) { admin.createTopics(topics).all().get(10, TimeUnit.SECONDS); }
+            try (var producer = new KafkaProducer<String, Object>(
+                    Map.of("bootstrap.servers", KAFKA.getBootstrapServers()), new StringSerializer(), new JacksonJsonSerializer<>())) {
+                producer.send(new ProducerRecord<>("orders-topic", strayOrder.toString(), new OrderPlacedEvent(
+                        strayOrder, buyer, "BTC_USDT", OrderSide.BUY, OrderType.LIMIT,
+                        new BigDecimal("100"), BigDecimal.ONE, Instant.now()))).get(10, TimeUnit.SECONDS);
+                producer.send(new ProducerRecord<>("orders-topic", buyOrder.toString(), new com.tj.common.event.OrderCancelledEvent(
+                        buyOrder, buyer, "BTC_USDT", new BigDecimal("50"), "USDT", Instant.now()))).get(10, TimeUnit.SECONDS);
+                producer.send(new ProducerRecord<>("trades-topic", tradeId.toString(), new com.tj.common.event.TradeExecutedEvent(
+                        tradeId, buyOrder, sellOrder, buyer, seller, "BTC_USDT",
+                        new BigDecimal("100"), BigDecimal.ONE, Instant.now()))).get(10, TimeUnit.SECONDS);
+            }
+            Instant deadline = Instant.now().plusSeconds(5);
+            do {
+                assertEquals(original, legacyFinancialState(buyer, seller));
+                var groups = admin.listConsumerGroups().all().get(10, TimeUnit.SECONDS);
+                assertTrue(groups.stream().noneMatch(group -> List.of("user-service-group", "portfolio-service-group").contains(group.groupId())));
+                Thread.sleep(200);
+            } while (Instant.now().isBefore(deadline));
+        }
+        try (var connection = databaseConnection();
+             var statement = connection.prepareStatement("select count(*) from orders where id = ?")) {
+            statement.setObject(1, strayOrder);
+            try (var rows = statement.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+        try (var connection = databaseConnection();
+             var statement = connection.prepareStatement("select count(*) from trades where id = ?")) {
+            statement.setObject(1, tradeId);
+            try (var rows = statement.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+    }
+
+    private static List<String> legacyFinancialState(UUID buyer, UUID seller) throws Exception {
+        var result = new ArrayList<String>();
+        try (var connection = databaseConnection()) {
+            for (String sql : List.of(
+                    "select row_to_json(a)::text from accounts a where user_id in (?, ?) order by id",
+                    "select row_to_json(w)::text from wallet_balances w where user_id in (?, ?) order by id",
+                    "select row_to_json(r)::text from fund_reservation r where user_id in (?, ?) order by order_id")) {
+                try (var statement = connection.prepareStatement(sql)) {
+                    statement.setObject(1, buyer); statement.setObject(2, seller);
+                    try (var rows = statement.executeQuery()) { while (rows.next()) { result.add(rows.getString(1)); } }
+                }
+            }
+        }
+        return result;
+    }
+
     private static HttpResponse<String> walletHttp(String module, String method, String suffix, String token, String body) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get(module) + "/api/v1/wallets" + suffix)).timeout(Duration.ofSeconds(15));
 

@@ -111,43 +111,4 @@ public class WalletBalanceRepository {
         return Optional.empty(); 
     }
 
-    public void ensureWalletExists(UUID userId, String asset){
-        dsl.insertInto(WALLET_BALANCES)
-                .set(WALLET_BALANCES.USER_ID, userId)
-                .set(WALLET_BALANCES.CURRENCY, asset)
-                .set(WALLET_BALANCES.AVAILABLE, BigDecimal.ZERO)
-                .set(WALLET_BALANCES.LOCKED, BigDecimal.ZERO)
-                .onConflict(WALLET_BALANCES.USER_ID, WALLET_BALANCES.CURRENCY)
-                .doNothing()
-                .execute();
-    }
-
-    public void settleTrade(UUID buyerId, UUID sellerId, String baseAsset, String quoteAsset, BigDecimal baseAmount, BigDecimal quoteAmount){
-        ensureWalletExists(buyerId, baseAsset);
-        ensureWalletExists(sellerId, quoteAsset);
-
-        dsl.update(WALLET_BALANCES)
-                .set(WALLET_BALANCES.LOCKED, WALLET_BALANCES.LOCKED.minus(quoteAmount))
-                .where(WALLET_BALANCES.USER_ID.eq(buyerId))
-                .and(WALLET_BALANCES.CURRENCY.eq(quoteAsset))
-                .execute();
-
-        dsl.update(WALLET_BALANCES)
-                .set(WALLET_BALANCES.AVAILABLE, WALLET_BALANCES.AVAILABLE.plus(baseAmount))
-                .where(WALLET_BALANCES.USER_ID.eq(buyerId))
-                .and(WALLET_BALANCES.CURRENCY.eq(baseAsset))
-                .execute();
-
-        dsl.update(WALLET_BALANCES)
-                .set(WALLET_BALANCES.LOCKED, WALLET_BALANCES.LOCKED.minus(baseAmount))
-                .where(WALLET_BALANCES.USER_ID.eq(sellerId))
-                .and(WALLET_BALANCES.CURRENCY.eq(baseAsset))
-                .execute();
-
-        dsl.update(WALLET_BALANCES)
-                .set(WALLET_BALANCES.AVAILABLE, WALLET_BALANCES.AVAILABLE.plus(quoteAmount))
-                .where(WALLET_BALANCES.USER_ID.eq(sellerId))
-                .and(WALLET_BALANCES.CURRENCY.eq(quoteAsset))
-                .execute();
-    }
 }

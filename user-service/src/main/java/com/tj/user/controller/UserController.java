@@ -1,19 +1,12 @@
 package com.tj.user.controller;
 
-import com.google.api.Http;
-import com.tj.common.dto.AccountDTO;
 import com.tj.common.dto.UserDTO;
-import com.tj.user.dto.CreateAccountRequest;
-import com.tj.user.dto.UserRegisterRequest;
-import com.tj.user.service.AccountService;
 import com.tj.user.service.UserService;
 import lombok.RequiredArgsConstructor;
-import org.apache.catalina.connector.Response;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.math.BigDecimal;
 import java.util.UUID;
 
 @RestController
@@ -21,7 +14,6 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class UserController {
     private final UserService userService;
-    private final AccountService accountService;
 
     @GetMapping("/{id}")
     public ResponseEntity<UserDTO> getUserById(
