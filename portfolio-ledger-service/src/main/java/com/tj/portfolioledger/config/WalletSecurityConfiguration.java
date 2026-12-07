@@ -67,7 +67,7 @@ public class WalletSecurityConfiguration {
     @Bean
     @Order(1)
     SecurityFilterChain walletSecurity(HttpSecurity http, JwtDecoder walletJwtDecoder) throws Exception {
-        return http.securityMatcher("/api/v1/wallets", "/api/v1/wallets/**")
+        return http.securityMatcher("/api/v1/wallets", "/api/v1/wallets/**", "/api/v1/accounts", "/api/v1/accounts/**")
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())

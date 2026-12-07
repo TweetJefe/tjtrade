@@ -56,8 +56,10 @@ See WalletBalanceEvents.md for the event contract, recovery and delivery semanti
 
 ## Legacy migration and external payments
 
-The old account deposit/withdrawal HTTP routes now return 410 and their service/repository
-funding methods have been removed. Legacy accounts are not wallet identifiers. Their balances
+All legacy account HTTP routes now return 410, including wallet creation and balance reads.
+Their deposit/withdrawal service and repository methods have been removed.
+The Gateway routes financial requests to the ledger wallet API. WalletApi.md describes the
+authenticated client contract and same-wallet funding/reservation flow. Legacy accounts are not wallet identifiers. Their balances
 are not automatically copied. Migrating existing legacy funds and retiring the remaining
 legacy reservation/settlement paths require a separate controlled cutover.
 

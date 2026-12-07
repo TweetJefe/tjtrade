@@ -10,6 +10,15 @@
     <artifactId>order-risk-service</artifactId>
     <dependencies>
         <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.swagger.core.v3</groupId>
+            <artifactId>swagger-annotations-jakarta</artifactId>
+            <version>2.2.36</version>
+        </dependency>
+        <dependency>
             <groupId>com.tj</groupId>
             <artifactId>common-api</artifactId>
             <version>${project.version}</version>

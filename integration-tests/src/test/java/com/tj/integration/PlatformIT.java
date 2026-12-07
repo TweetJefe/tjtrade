@@ -140,6 +140,8 @@ class PlatformIT {
             command.add("--spring.kafka.consumer.properties.heartbeat.interval.ms=3000");
         }
         var builder = new ProcessBuilder(command).directory(ROOT.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
+        builder.environment().put("USER_HTTP_URI", "http://localhost:" + PORTS.get("user-service"));
+        builder.environment().put("RISK_HTTP_URI", "http://localhost:" + PORTS.get("order-risk-service"));
         builder.environment().put("LEDGER_HTTP_URI", "http://localhost:" + PORTS.get("portfolio-ledger-service"));
         builder.environment().put("JWTSECRET", java.util.Base64.getEncoder().encodeToString(
                 "platform-smoke-test-secret-at-least-32-bytes-long".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
@@ -389,13 +391,22 @@ class PlatformIT {
     }
 
     private static HttpResponse<String> submitOrder(String body) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get("order-risk-service") + "/api/v1/risk"))
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        String userId = mapper.readTree(body).get("userId").asString();
+        return riskHttp("order-risk-service", walletToken(userId, Instant.now().plusSeconds(300)), body);
+    }
+
+    private static HttpResponse<String> riskHttp(String module, String token, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get(module) + "/api/v1/risk"));
+        if (token != null) {
+            request.header("Authorization", "Bearer " + token);
+        }
+
+        return HttpClient.newHttpClient().send(request
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(15))
                 .POST(HttpRequest.BodyPublishers.ofString(body))
-                .build();
-
-        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+                .build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private static void awaitMatching(UUID orderId) throws Exception {
@@ -607,6 +618,187 @@ class PlatformIT {
         assertEquals("25.00000000", events.get(1L).available());
         assertEquals("0.00000000", events.get(1L).locked());
         assertEquals(userId, events.get(1L).userId());
+    }
+
+    @Test
+    void gatewayWalletFlowUsesOneLedgerWalletForFundingReservationAndWithdrawal() throws Exception {
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        String email = "wallet-flow-" + UUID.randomUUID() + "@test.local";
+        String password = "Disposable-platform-wallet-password";
+        var registered = authHttp("/register", mapper.writeValueAsString(Map.of("email", email, "password", password, "username", "wallet-flow")));
+        assertEquals(200, registered.statusCode(), registered.body());
+        UUID userId = UUID.fromString(mapper.readTree(registered.body()).get("userId").asString());
+        var login = authHttp("/login", mapper.writeValueAsString(Map.of("email", email, "password", password)));
+        assertEquals(200, login.statusCode(), login.body());
+        String token = mapper.readTree(login.body()).get("token").asString();
+        UUID accountId = UUID.randomUUID();
+
+        try (var connection = databaseConnection();
+             var statement = connection.prepareStatement("insert into accounts (id, user_id, currency, balance) values (?, ?, 'USDT', 9000)")) {
+            statement.setObject(1, accountId);
+            statement.setObject(2, userId);
+            statement.executeUpdate();
+        }
+
+        var created = walletHttp("api-gateway", "POST", "", token, "{\"currency\":\"USDT\"}");
+        assertEquals(201, created.statusCode(), created.body());
+        String walletId = mapper.readTree(created.body()).get("walletId").asString();
+        assertNotEquals(accountId.toString(), walletId);
+        String deposit = mapper.writeValueAsString(Map.of("operationId", UUID.randomUUID(), "amount", "1000"));
+        assertEquals(200, walletHttp("api-gateway", "POST", "/" + walletId + "/simulated-deposits", token, deposit).statusCode());
+        UUID orderId = UUID.randomUUID();
+        String command = mapper.writeValueAsString(Map.of("orderId", orderId, "symbol", "BTC_USDT",
+                "side", "BUY", "type", "LIMIT", "price", "100", "quantity", "2"));
+        var accepted = riskHttp("api-gateway", token, command);
+        assertEquals(200, accepted.statusCode(), accepted.body());
+        awaitMatching(orderId);
+        assertWalletSnapshot(walletId, token, "800.00000000", "200.00000000");
+
+        String withdrawal = mapper.writeValueAsString(Map.of("operationId", UUID.randomUUID(), "amount", "100"));
+        var withdrawn = walletHttp("api-gateway", "POST", "/" + walletId + "/simulated-withdrawals", token, withdrawal);
+        assertEquals(200, withdrawn.statusCode(), withdrawn.body());
+        assertEquals("APPLIED", mapper.readTree(withdrawn.body()).get("outcome").asString());
+        assertWalletSnapshot(walletId, token, "700.00000000", "200.00000000");
+
+        String excessive = mapper.writeValueAsString(Map.of("operationId", UUID.randomUUID(), "amount", "800"));
+        var rejected = walletHttp("api-gateway", "POST", "/" + walletId + "/simulated-withdrawals", token, excessive);
+        assertEquals(200, rejected.statusCode(), rejected.body());
+        assertEquals("INSUFFICIENT_FUNDS", mapper.readTree(rejected.body()).get("outcome").asString());
+        var retried = riskHttp("api-gateway", token, command);
+        assertEquals(200, retried.statusCode(), retried.body());
+        assertTrue(retried.body().contains("ALREADY_ACCEPTED"));
+        assertWalletSnapshot(walletId, token, "700.00000000", "200.00000000");
+        var list = walletHttp("api-gateway", "GET", "", token, null);
+        assertEquals(200, list.statusCode(), list.body());
+        assertEquals(walletId, mapper.readTree(list.body()).get(0).get("walletId").asString());
+
+        try (var connection = databaseConnection()) {
+            try (var statement = connection.prepareStatement("select balance, reserved_balance from accounts where id = ?")) {
+                statement.setObject(1, accountId);
+                try (var rows = statement.executeQuery()) {
+                    assertTrue(rows.next());
+                    assertEquals(new BigDecimal("9000.00000000"), rows.getBigDecimal(1));
+                    assertEquals(new BigDecimal("0.00000000"), rows.getBigDecimal(2));
+                }
+            }
+            try (var statement = connection.prepareStatement("""
+                    select w.id, r.remaining_amount from fund_reservation r
+                    join wallet_balances w on w.user_id = r.user_id and w.currency = r.asset where r.order_id = ?
+                    """)) {
+                statement.setObject(1, orderId);
+                try (var rows = statement.executeQuery()) {
+                    assertTrue(rows.next());
+                    assertEquals(UUID.fromString(walletId), rows.getObject(1, UUID.class));
+                    assertEquals(new BigDecimal("200.00000000"), rows.getBigDecimal(2));
+                }
+            }
+        }
+    }
+
+    @Test
+    void admissionChecksJwtAndRejectsSpoofedOwnerThroughGatewayAndDirectHttp() throws Exception {
+        UUID victim = createFundedWallet("1000");
+        UUID attacker = createUser();
+        UUID orderId = UUID.randomUUID();
+        String body = orderCommand(orderId, victim, "BUY", "1");
+        String attackerToken = walletToken(attacker.toString(), Instant.now().plusSeconds(300));
+
+        for (String module : List.of("api-gateway", "order-risk-service")) {
+            for (String invalid : new String[]{null, "bad-token", walletToken(attacker.toString(), Instant.now().minusSeconds(300)),
+                    walletToken("not-a-uuid", Instant.now().plusSeconds(300))}) {
+                var response = riskHttp(module, invalid, body);
+                assertEquals(401, response.statusCode(), response.body());
+            }
+            var spoof = riskHttp(module, attackerToken, body);
+            assertEquals(403, spoof.statusCode(), spoof.body());
+            assertTrue(spoof.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+        }
+        var forged = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get("order-risk-service") + "/api/v1/risk"))
+                .header("Content-Type", "application/json").header("X-User-Id", victim.toString())
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        assertEquals(401, HttpClient.newHttpClient().send(forged, HttpResponse.BodyHandlers.ofString()).statusCode());
+
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement("select count(*) from orders where id = ?")) {
+            statement.setObject(1, orderId);
+            try (var rows = statement.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+    }
+
+    @Test
+    void allLegacyAccountReadsAndCreationAreRetiredAndLedgerRequiresJwt() throws Exception {
+        UUID userId = createUser();
+        String token = walletToken(userId.toString(), Instant.now().plusSeconds(300));
+        String accountId = UUID.randomUUID().toString();
+        String[][] requests = {
+                {"POST", ""}, {"GET", "/" + accountId + "/balance"},
+                {"GET", "/user/" + userId + "/balance?currency=USDT"},
+                {"PATCH", "/" + accountId + "/deposit"}, {"PATCH", "/" + accountId + "/withdraw"}
+        };
+        for (String module : List.of("api-gateway", "portfolio-ledger-service", "user-service")) {
+            for (String[] operation : requests) {
+                var response = accountHttp(module, operation[0], operation[1], token);
+                assertEquals(410, response.statusCode(), response.body());
+                assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+                assertTrue(response.body().contains("/api/v1/wallets"));
+            }
+        }
+        assertEquals(401, accountHttp("portfolio-ledger-service", "GET", "/" + accountId + "/balance", null).statusCode());
+        assertEquals(401, accountHttp("api-gateway", "GET", "/" + accountId + "/balance", null).statusCode());
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement("select count(*) from accounts where user_id = ?")) {
+            statement.setObject(1, userId);
+            try (var rows = statement.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+    }
+
+    @Test
+    void ledgerIndependentlyProtectsWalletReadsAndBothFundingOperations() throws Exception {
+        UUID owner = createFundedWallet("1000");
+        String ownerToken = walletToken(owner.toString(), Instant.now().plusSeconds(300));
+        String otherToken = walletToken(createUser().toString(), Instant.now().plusSeconds(300));
+        String walletId;
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement("select id from wallet_balances where user_id = ? and currency = 'USDT'")) {
+            statement.setObject(1, owner);
+            try (var rows = statement.executeQuery()) { assertTrue(rows.next()); walletId = rows.getString(1); }
+        }
+        for (String module : List.of("api-gateway", "portfolio-ledger-service")) {
+            assertEquals(401, walletHttp(module, "GET", "", null, null).statusCode());
+            assertEquals(401, walletHttp(module, "GET", "/" + walletId, null, null).statusCode());
+            assertEquals(404, walletHttp(module, "GET", "/" + walletId, otherToken, null).statusCode());
+            for (String operation : List.of("simulated-deposits", "simulated-withdrawals")) {
+                String body = "{\"operationId\":\"" + UUID.randomUUID() + "\",\"amount\":\"10\"}";
+                assertEquals(401, walletHttp(module, "POST", "/" + walletId + "/" + operation, null, body).statusCode());
+                assertEquals(404, walletHttp(module, "POST", "/" + walletId + "/" + operation, otherToken, body).statusCode());
+            }
+        }
+        assertWalletSnapshot(walletId, ownerToken, "1000.00000000", "0.00000000");
+    }
+
+    private static void assertWalletSnapshot(String walletId, String token, String available, String locked) throws Exception {
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        for (String module : List.of("api-gateway", "portfolio-ledger-service")) {
+            var response = walletHttp(module, "GET", "/" + walletId, token, null);
+            assertEquals(200, response.statusCode(), response.body());
+            var wallet = mapper.readTree(response.body());
+            assertEquals(walletId, wallet.get("walletId").asString());
+            assertEquals(available, wallet.get("available").asString());
+            assertEquals(locked, wallet.get("locked").asString());
+        }
+    }
+
+    private static HttpResponse<String> authHttp(String suffix, String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get("api-gateway") + "/api/v1/auth" + suffix))
+                .timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static HttpResponse<String> accountHttp(String module, String method, String suffix, String token) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get(module) + "/api/v1/accounts" + suffix))
+                .timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json");
+        if (token != null) { request.header("Authorization", "Bearer " + token); }
+        return HttpClient.newHttpClient().send(request.method(method,
+                method.equals("GET") ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString("{}")).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private static HttpResponse<String> walletHttp(String module, String method, String suffix, String token, String body) throws Exception {

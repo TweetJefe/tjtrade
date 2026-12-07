@@ -1,6 +1,8 @@
 package com.tj.orderrisk.controller;
 
 import io.grpc.StatusRuntimeException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.http.MediaType;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -9,6 +11,17 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 @RestControllerAdvice
 public class OrderAdmissionExceptionHandler {
+
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<ProblemDetail> ownershipFailure(AccessDeniedException exception) {
+        var problem = ProblemDetail.forStatusAndDetail(HttpStatus.FORBIDDEN,
+                "Order user must match the authenticated subject");
+        problem.setTitle("Order ownership mismatch");
+
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
 
     @ExceptionHandler(StatusRuntimeException.class)
     public ResponseEntity<ProblemDetail> grpcFailure(StatusRuntimeException exception) {
