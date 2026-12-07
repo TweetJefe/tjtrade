@@ -49,9 +49,10 @@ Replays return the original snapshot, even after subsequent operations change th
 Read the wallet API separately for current balances. Insufficient funds remains rejected
 after a later deposit. History references prohibit deletion of referenced wallets and users.
 
-There is currently no consumer of simulator funding events, so these operations do not
-publish Kafka messages. A future balance event must be inserted into a dedicated compatible
-Outbox stream in the same SQL transaction, without direct Kafka sends from this service.
+Every actual wallet balance change now produces a versioned snapshot through the PostgreSQL
+wallet trigger and dedicated wallet balance Outbox. Kafka publication follows the SQL commit.
+Idempotent replays and business rejections do not produce another balance event.
+See WalletBalanceEvents.md for the event contract, recovery and delivery semantics.
 
 ## Legacy migration and external payments
 

@@ -113,8 +113,16 @@
                                         <file name="src/main/resources/db/changelog/outbox_publish_cursor.sql"/>
                                         <file name="src/main/resources/db/changelog/wallet-financial-constraints.sql"/>
                                         <file name="src/main/resources/db/changelog/wallet-operation.sql"/>
+                                        <file name="src/main/resources/db/changelog/wallet-balance-events.sql"/>
                                     </filelist>
                                 </concat>
+                                <!-- Replay table DDL offline; PostgreSQL trigger behavior is verified against real PostgreSQL. -->
+                                <replaceregexp file="${project.build.directory}/schema.sql"
+                                               match="-- BEGIN WALLET EVENT TRIGGERS[\s\S]*?-- END WALLET EVENT TRIGGERS"
+                                               replace=""/>
+                                <replaceregexp file="${project.build.directory}/schema.sql"
+                                               match="LOCK TABLE wallet_balances IN ACCESS EXCLUSIVE MODE;"
+                                               replace=""/>
                                 <!-- Match PostgreSQL's implicit FK name in the offline DDL simulation. -->
                                 <replaceregexp file="${project.build.directory}/schema.sql"
                                                match="(CREATE TABLE IF NOT EXISTS orders \([\s\S]*?user_id UUID NOT NULL) REFERENCES users\(id\) ON DELETE CASCADE"
@@ -152,7 +160,7 @@
                     <generator>
                         <database>
                             <name>org.jooq.meta.extensions.ddl.DDLDatabase</name>
-                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor|wallet_operation</includes>
+                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor|wallet_operation|wallet_balance_outbox</includes>
                             <forcedTypes>
                                 <forcedType>
                                     <name>JSONB</name>

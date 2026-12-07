@@ -315,6 +315,25 @@ class WalletOperationIT {
         }
     }
 
+    @Test
+    void idempotentCommandsAndReservationsEmitOnlyActualBalanceChanges() {
+        UUID userId = user();
+        UUID walletId = wallet(userId);
+        var command = new DepositFundsCommand(UUID.randomUUID(), walletId, BigDecimal.TEN, userId);
+        operations.deposit(command);
+        operations.deposit(command);
+        var reserve = new ReserveFundsCommand(UUID.randomUUID(), userId, "USDT", new BigDecimal("3"));
+        reservations.reserveFunds(reserve);
+        reservations.reserveFunds(reserve);
+        operations.withdraw(new WithdrawFundsCommand(UUID.randomUUID(), walletId, new BigDecimal("100"), userId));
+
+        assertEquals(2L, jdbc.queryForObject("select wallet_version from wallet_balances where id = ?", Long.class, walletId));
+        assertEquals(3, jdbc.queryForObject("select count(*) from wallet_balance_outbox where wallet_id = ?", Integer.class, walletId));
+        var latest = jdbc.queryForMap("select available, locked from wallet_balance_outbox where wallet_id = ? and wallet_version = 2", walletId);
+        assertEquals(new BigDecimal("7.00000000"), latest.get("available"));
+        assertEquals(new BigDecimal("3.00000000"), latest.get("locked"));
+    }
+
     private UUID user() {
         UUID userId = UUID.randomUUID();
         jdbc.update("insert into users (id, email, password_hash) values (?, ?, 'fixture')", userId, userId + "@operations.test");

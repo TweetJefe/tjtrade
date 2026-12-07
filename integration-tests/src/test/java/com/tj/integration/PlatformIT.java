@@ -208,7 +208,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(13, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(14, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -565,6 +565,48 @@ class PlatformIT {
                 assertEquals(new BigDecimal("10.00000000"), rows.getBigDecimal(1));
             }
         }
+    }
+
+    @Test
+    void committedWalletSnapshotsReachKafkaFromTheLedgerScheduler() throws Exception {
+        UUID userId = createUser();
+        String token = walletToken(userId.toString(), Instant.now().plusSeconds(300));
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        var created = walletHttp("api-gateway", "POST", "", token, "{\"currency\":\"ETH\"}");
+        assertEquals(201, created.statusCode(), created.body());
+        String walletId = mapper.readTree(created.body()).get("walletId").asString();
+        String body = "{\"operationId\":\"" + UUID.randomUUID() + "\",\"amount\":\"25.00000000\"}";
+        assertEquals(200, walletHttp("api-gateway", "POST", "/" + walletId + "/simulated-deposits", token, body).statusCode());
+        String topic = com.tj.common.event.WalletMessages.BALANCE_EVENTS;
+        var events = new java.util.TreeMap<Long, com.tj.common.event.WalletMessages.BalanceChanged>();
+        var codec = new com.tj.messaging.WalletBalanceMessageCodec();
+        var properties = Map.<String, Object>of(
+                ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false,
+                ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed"
+        );
+
+        try (var consumer = new KafkaConsumer<>(properties, new StringDeserializer(), new StringDeserializer())) {
+            consumer.assign(List.of(new org.apache.kafka.common.TopicPartition(topic, 0),
+                    new org.apache.kafka.common.TopicPartition(topic, 1), new org.apache.kafka.common.TopicPartition(topic, 2)));
+            consumer.seekToBeginning(consumer.assignment());
+            Instant deadline = Instant.now().plusSeconds(30);
+
+            while (Instant.now().isBefore(deadline) && events.size() < 2) {
+                for (var record : consumer.poll(Duration.ofMillis(200))) {
+                    if (walletId.equals(record.key())) {
+                        var event = codec.decode(record.value());
+                        events.put(event.walletVersion(), event);
+                    }
+                }
+            }
+        }
+
+        assertEquals(List.of(0L, 1L), new ArrayList<>(events.keySet()));
+        assertEquals("0.00000000", events.get(0L).available());
+        assertEquals("25.00000000", events.get(1L).available());
+        assertEquals("0.00000000", events.get(1L).locked());
+        assertEquals(userId, events.get(1L).userId());
     }
 
     private static HttpResponse<String> walletHttp(String module, String method, String suffix, String token, String body) throws Exception {

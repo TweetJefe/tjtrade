@@ -72,7 +72,7 @@ class WalletConstraintsIT {
         migrate("portfolio-ledger-service", 0);
         migrate("portfolio-ledger-service", 0);
 
-        assertEquals(11, appliedChangesets());
+        assertEquals(12, appliedChangesets());
         assertEquals(new BigDecimal("12.34567890"), balance("available"));
         assertEquals(new BigDecimal("0.00000001"), balance("locked"));
         assertEquals(2, jdbc.queryForObject("""
@@ -99,7 +99,7 @@ class WalletConstraintsIT {
         // Explicit fixture repair is not part of the migration.
         jdbc.update("update wallet_balances set " + column + " = 1");
         migrate("portfolio-ledger-service", 0);
-        assertEquals(11, appliedChangesets());
+        assertEquals(12, appliedChangesets());
     }
 
     @ParameterizedTest
@@ -205,6 +205,34 @@ class WalletConstraintsIT {
                 "select balance from accounts where id = ? and user_id = ?", BigDecimal.class, accountId, userId));
         assertEquals(new BigDecimal("0.00000001"), jdbc.queryForObject(
                 "select reserved_balance from accounts where id = ?", BigDecimal.class, accountId));
+    }
+
+    @Test
+    void balanceEventUpgradeBackfillsSnapshotsAndVersionIncrementsRollback() throws Exception {
+        UUID userId = user();
+        wallet(userId, "12", "3");
+        var before = jdbc.queryForMap("select available, locked, created_at, updated_at from wallet_balances");
+        migrate("portfolio-ledger-service", 0);
+        var eventId = jdbc.queryForObject("select event_id from wallet_balance_outbox", UUID.class);
+        migrate("portfolio-ledger-service", 0);
+        assertEquals(eventId, jdbc.queryForObject("select event_id from wallet_balance_outbox", UUID.class));
+        assertEquals(before, jdbc.queryForMap("select available, locked, created_at, updated_at from wallet_balances"));
+        assertEquals(0L, jdbc.queryForObject("select wallet_version from wallet_balances", Long.class));
+        jdbc.update("update wallet_balances set available = available");
+        assertEquals(1, jdbc.queryForObject("select count(*) from wallet_balance_outbox", Integer.class));
+
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            statement.executeUpdate("update wallet_balances set available = 11");
+            connection.rollback();
+        }
+
+        assertEquals(0L, jdbc.queryForObject("select wallet_version from wallet_balances", Long.class));
+        assertEquals(1, jdbc.queryForObject("select count(*) from wallet_balance_outbox", Integer.class));
+        jdbc.update("update wallet_balances set available = 10, locked = 5");
+        assertEquals(1L, jdbc.queryForObject("select wallet_version from wallet_balances", Long.class));
+        assertEquals(2, jdbc.queryForObject("select count(*) from wallet_balance_outbox", Integer.class));
+        assertThrows(RuntimeException.class, () -> jdbc.update("update wallet_balances set wallet_version = 100"));
     }
 
     private UUID user() {

@@ -5,7 +5,6 @@ import com.tj.common.event.TradeExecutedEvent;
 import com.tj.user.dto.CreateAccountRequest;
 import com.tj.user.exception.AccountNotFoundException;
 import com.tj.user.exception.UserNotFoundException;
-import com.tj.user.kafka.AccountKafkaProducer;
 import com.tj.user.model.Account;
 import com.tj.user.repository.AccountRepository;
 import com.tj.user.repository.UserRepository;
@@ -24,7 +23,6 @@ import java.util.UUID;
 public class AccountServiceImpl implements AccountService{
     private final AccountRepository accountRepository;
     private final UserRepository userRepository;
-    private final AccountKafkaProducer kafkaProducer;
 
     @Override
     public AccountDTO createAccount(CreateAccountRequest request){
@@ -65,10 +63,9 @@ public class AccountServiceImpl implements AccountService{
     @Override
     @Transactional
     public void unreserveFunds(UUID userId, String currency, BigDecimal amount) {
-        Account account = accountRepository.unreserveFunds(userId, currency, amount)
+        accountRepository.unreserveFunds(userId, currency, amount)
                 .orElseThrow(() -> new RuntimeException("Account not found or invalid balance for unreserve"));
 
-        kafkaProducer.sendBalanceEvent(account, "UNRESERVE", amount);
         log.info("Unreserved {} {} for user {}", amount, currency, userId);
     }
 
@@ -81,21 +78,17 @@ public class AccountServiceImpl implements AccountService{
 
         BigDecimal totalCost = event.price().multiply(event.quantity());
 
-        Account buyerDeducted = accountRepository.deductFunds(event.buyerUserId(), quoteCurrency, totalCost)
+        accountRepository.deductFunds(event.buyerUserId(), quoteCurrency, totalCost)
                 .orElseThrow(() -> new RuntimeException("Failed to deduct funds from buyer"));
-        kafkaProducer.sendBalanceEvent(buyerDeducted, "SETTLEMENT", totalCost);
 
-        Account buyerDeposited = accountRepository.depositFundsByUserId(event.buyerUserId(), baseCurrency, event.quantity())
+        accountRepository.depositFundsByUserId(event.buyerUserId(), baseCurrency, event.quantity())
                 .orElseThrow(() -> new RuntimeException("Failed to deposit funds to buyer's account"));
-        kafkaProducer.sendBalanceEvent(buyerDeposited, "SETTLEMENT", event.quantity());
 
-        Account sellerDeducted = accountRepository.deductFunds(event.sellerUserId(), baseCurrency, event.quantity())
+        accountRepository.deductFunds(event.sellerUserId(), baseCurrency, event.quantity())
                 .orElseThrow(() -> new RuntimeException("Failed to deduct funds from seller"));
-        kafkaProducer.sendBalanceEvent(sellerDeducted, "SETTLEMENT", event.quantity());
 
-        Account sellerDeposited = accountRepository.depositFundsByUserId(event.sellerUserId(), quoteCurrency, totalCost)
+        accountRepository.depositFundsByUserId(event.sellerUserId(), quoteCurrency, totalCost)
                 .orElseThrow(() -> new RuntimeException("Failed to deposit funds to seller's account"));
-        kafkaProducer.sendBalanceEvent(sellerDeposited, "SETTLEMENT", totalCost);
 
         log.info("Trade {} settled successfully for symbol {}", event.tradeId(), event.symbol());
     }
@@ -103,10 +96,9 @@ public class AccountServiceImpl implements AccountService{
     @Override
     @Transactional
     public void reserveFunds(UUID userId, String currency, BigDecimal amount) {
-        Account account = accountRepository.reserveFunds(userId, currency, amount)
+        accountRepository.reserveFunds(userId, currency, amount)
                 .orElseThrow(() -> new RuntimeException("Insufficient funds or account not found for reservation"));
 
-        kafkaProducer.sendBalanceEvent(account, "RESERVE", amount);
         log.info("Reserved {} {} for user {}", amount, currency, userId);
     }
 

@@ -21,6 +21,19 @@ public class OutboxPublisherConfiguration {
     }
 
     @Bean
+    NewTopic walletBalanceEventsTopic(
+            @Value("${tjtrade.kafka.balance-partitions:3}") int partitions,
+            @Value("${tjtrade.kafka.balance-replicas:1}") int replicas
+    ) {
+        if (partitions <= 0 || replicas <= 0 || replicas > Short.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid wallet event topic topology");
+        }
+
+        return new NewTopic(com.tj.common.event.WalletMessages.BALANCE_EVENTS, partitions, (short) replicas)
+                .configs(java.util.Map.of("min.insync.replicas", Integer.toString(Math.min(2, replicas))));
+    }
+
+    @Bean
     NewTopic matchingCommandsTopic(
             @Value("${tjtrade.kafka.command-partitions:3}") int partitions,
             @Value("${tjtrade.kafka.command-replicas:1}") int replicas
