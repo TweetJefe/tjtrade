@@ -71,6 +71,10 @@
     <build>
         <plugins>
             <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+            </plugin>
+            <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
             </plugin>
@@ -101,7 +105,7 @@
                             <properties>
                                 <property>
                                     <key>scripts</key>
-                                    <value>src/main/resources/db/changelog/db-init.sql</value>
+                                    <value>${project.build.directory}/user-schema.sql</value>
                                 </property>
                                 <property>
                                     <key>sort</key>

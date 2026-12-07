@@ -61,6 +61,33 @@
         <pluginManagement>
             <plugins>
                 <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-antrun-plugin</artifactId>
+                    <version>3.2.0</version>
+                    <executions>
+                        <execution>
+                            <id>assemble-user-codegen-ddl</id>
+                            <phase>initialize</phase>
+                            <goals><goal>run</goal></goals>
+                            <configuration>
+                                <target>
+                                    <mkdir dir="${project.build.directory}"/>
+                                    <concat destfile="${project.build.directory}/user-schema.sql" fixlastline="yes">
+                                        <filelist dir="${project.basedir}/../user-service/src/main/resources/db/changelog">
+                                            <file name="db-init.sql"/>
+                                            <file name="account-history.sql"/>
+                                        </filelist>
+                                    </concat>
+                                    <!-- Use PostgreSQL's implicit FK name when replaying the DDL offline. -->
+                                    <replace file="${project.build.directory}/user-schema.sql"
+                                             token="user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE"
+                                             value="user_id UUID NOT NULL CONSTRAINT accounts_user_id_fkey REFERENCES users(id) ON DELETE CASCADE"/>
+                                </target>
+                            </configuration>
+                        </execution>
+                    </executions>
+                </plugin>
+                <plugin>
                     <groupId>org.springframework.boot</groupId>
                     <artifactId>spring-boot-maven-plugin</artifactId>
                     <configuration>

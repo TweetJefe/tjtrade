@@ -60,7 +60,7 @@ class WalletConstraintsIT {
         new JdbcTemplate(source).execute("create schema " + schema);
         source.setCurrentSchema(schema);
         jdbc = new JdbcTemplate(source);
-        migrate("user-service", 0);
+        migrate("user-service", 3);
         migrate("portfolio-ledger-service", 6);
         assertEquals(9, appliedChangesets());
     }
@@ -185,6 +185,26 @@ class WalletConstraintsIT {
                 """, String.class));
         UUID emptyUserId = user();
         assertEquals(1, jdbc.update("delete from users where id = ?", emptyUserId));
+    }
+
+    @Test
+    void upgradingAnExistingAccountPreservesItsBalancesWhenTheOwnerIsClosed() throws Exception {
+        UUID userId = user();
+        UUID accountId = UUID.randomUUID();
+        jdbc.update("""
+                insert into accounts (id, user_id, currency, balance, reserved_balance)
+                values (?, ?, 'USDT', 12.34567890, 0.00000001)
+                """, accountId, userId);
+
+        migrate("user-service", 0);
+        migrate("user-service", 0);
+
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update("delete from users where id = ?", userId));
+        assertEquals(1, jdbc.update("update users set status = 'DELETED' where id = ?", userId));
+        assertEquals(new BigDecimal("12.34567890"), jdbc.queryForObject(
+                "select balance from accounts where id = ? and user_id = ?", BigDecimal.class, accountId, userId));
+        assertEquals(new BigDecimal("0.00000001"), jdbc.queryForObject(
+                "select reserved_balance from accounts where id = ?", BigDecimal.class, accountId));
     }
 
     private UUID user() {
