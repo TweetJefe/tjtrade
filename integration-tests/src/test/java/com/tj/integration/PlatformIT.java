@@ -251,7 +251,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(15, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(16, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -409,6 +409,75 @@ class PlatformIT {
 
         var conflict = submitOrder(firstBody.replace("\"quantity\":\"2\"", "\"quantity\":\"3\""));
         assertEquals(409, conflict.statusCode(), conflict.body());
+        assertPublishedMatchingResults(List.of(firstOrder, secondOrder));
+    }
+
+    private static void assertPublishedMatchingResults(List<UUID> orderIds) throws Exception {
+        Instant deadline = Instant.now().plusSeconds(20);
+
+        while (Instant.now().isBefore(deadline)) {
+            try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                    "select count(*) from matching_result_outbox where payload->>'orderId' in (?, ?) and published_at is not null")) {
+                statement.setString(1, orderIds.get(0).toString());
+                statement.setString(2, orderIds.get(1).toString());
+
+                try (var rows = statement.executeQuery()) {
+                    assertTrue(rows.next());
+
+                    if (rows.getInt(1) == orderIds.size()) {
+                        break;
+                    }
+                }
+            }
+
+            Thread.sleep(100);
+        }
+
+        Map<String, Object> properties = Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
+                ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false, ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed",
+                ConsumerConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, 10000);
+        var codec = new com.tj.messaging.MatchingResultMessageCodec();
+        var seen = new HashMap<UUID, String>();
+
+        try (var consumer = new KafkaConsumer<>(properties, new StringDeserializer(), new StringDeserializer())) {
+            consumer.assign(List.of(new org.apache.kafka.common.TopicPartition(com.tj.common.event.MatchingResults.RESULTS, 0),
+                    new org.apache.kafka.common.TopicPartition(com.tj.common.event.MatchingResults.RESULTS, 1),
+                    new org.apache.kafka.common.TopicPartition(com.tj.common.event.MatchingResults.RESULTS, 2)));
+            consumer.seekToBeginning(consumer.assignment());
+            deadline = Instant.now().plusSeconds(15);
+
+            while (Instant.now().isBefore(deadline) && seen.size() < orderIds.size()) {
+                for (var record : consumer.poll(Duration.ofMillis(200))) {
+                    var message = codec.decode(record.key(), record.value());
+
+                    if (orderIds.contains(message.payload().orderId())) {
+                        String previous = seen.putIfAbsent(message.payload().orderId(), record.value());
+
+                        if (previous != null) {
+                            assertEquals(previous, record.value(), "Result retry must preserve its persisted envelope");
+                        }
+                    }
+                }
+            }
+        }
+
+        assertEquals(new java.util.HashSet<>(orderIds), seen.keySet());
+
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                "select event_id, payload::text, created_at, published_at from matching_result_outbox where payload->>'orderId' = ?")) {
+            for (UUID orderId : orderIds) {
+                statement.setString(1, orderId.toString());
+
+                try (var rows = statement.executeQuery()) {
+                    assertTrue(rows.next());
+                    var message = codec.decode(seen.get(orderId));
+                    assertEquals(rows.getObject("event_id", UUID.class), message.eventId());
+                    assertEquals(rows.getObject("created_at", java.time.OffsetDateTime.class).toInstant(), message.occurredAt());
+                    assertNotNull(rows.getObject("published_at"));
+                    assertEquals(codec.encodeBatch(message.payload()), codec.encodeBatch(codec.decodeBatch(rows.getString("payload"))));
+                }
+            }
+        }
     }
 
     @Test

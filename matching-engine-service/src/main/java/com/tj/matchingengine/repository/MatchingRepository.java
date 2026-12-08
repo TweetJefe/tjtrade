@@ -29,7 +29,12 @@ public class MatchingRepository {
     private final MatchingResultMessageCodec resultCodec = new MatchingResultMessageCodec();
 
     public long lockMarket(String symbol) {
-        jdbc.update("insert into matching_market (symbol) values (?) on conflict (symbol) do nothing", symbol);
+        int inserted = jdbc.update("insert into matching_market (symbol) values (?) on conflict (symbol) do nothing", symbol);
+
+        if (inserted == 1) {
+            // Existing markets never touch the publication lock on the matching path.
+            jdbc.update("insert into matching_result_publish_cursor (symbol) values (?)", symbol);
+        }
 
         return jdbc.queryForObject("select last_sequence from matching_market where symbol = ? for update", Long.class, symbol);
     }

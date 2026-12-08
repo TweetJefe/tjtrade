@@ -149,6 +149,7 @@ class DatabasePermissionsIT {
             denied(ledger, "update users set status = 'ACTIVE' where false");
             denied(ledger, "delete from users where false");
             denied(ledger, "update matching_market set last_sequence = 0 where false");
+            denied(ledger, "update matching_result_publish_cursor set last_published_sequence = 0 where false");
             denied(matching, "update wallet_balances set available = 100000 where false");
             denied(matching, "select * from users");
             denied(matching, "select public.wallet_owner_is_active('" + USER + "')");
