@@ -115,6 +115,7 @@
                                         <file name="src/main/resources/db/changelog/wallet-operation.sql"/>
                                         <file name="src/main/resources/db/changelog/wallet-balance-events.sql"/>
                                         <file name="src/main/resources/db/changelog/ledger-matching-inbox.sql"/>
+                                        <file name="src/main/resources/db/changelog/ledger-settlement.sql"/>
                                     </filelist>
                                 </concat>
                                 <!-- Replay table DDL offline; PostgreSQL trigger behavior is verified against real PostgreSQL. -->

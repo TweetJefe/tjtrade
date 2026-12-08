@@ -13,14 +13,14 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(name = "tjtrade.matching.inbox.enabled", havingValue = "true", matchIfMissing = true)
 public class LedgerMatchingResultKafkaListener {
 
-    private final MatchingResultInboxService service;
+    private final MatchingResultProcessor processor;
 
     @KafkaListener(topics = MatchingResults.RESULTS, groupId = MatchingResultInbox.CONSUMER,
             containerFactory = "ledgerMatchingResultContainerFactory")
     public void handle(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
-        service.receive(record.key(), record.value());
+        processor.process(record.key(), record.value());
 
-        // The entire result is durable before acknowledging Kafka; RECEIVED is not financially APPLIED.
+        // Inbox registration, settlement, balance Outbox and APPLIED have committed before acknowledgment.
         acknowledgment.acknowledge();
     }
 }

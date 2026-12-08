@@ -251,7 +251,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(17, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(18, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -375,6 +375,7 @@ class PlatformIT {
         var sell = submitOrder(orderCommand(secondOrder, seller, "SELL", "1"));
         assertEquals(200, sell.statusCode(), sell.body());
         awaitMatching(secondOrder);
+        assertPublishedMatchingResults(List.of(firstOrder, secondOrder));
 
         try (var connection = databaseConnection()) {
             try (var statement = connection.prepareStatement("select count(*) from fund_reservation where order_id in (?, ?)")) {
@@ -402,14 +403,13 @@ class PlatformIT {
                 try (var rows = statement.executeQuery()) {
                     assertTrue(rows.next());
                     assertEquals(0, new BigDecimal("800").compareTo(rows.getBigDecimal(1)));
-                    assertEquals(0, new BigDecimal("200").compareTo(rows.getBigDecimal(2)));
+                    assertEquals(0, new BigDecimal("100").compareTo(rows.getBigDecimal(2)));
                 }
             }
         }
 
         var conflict = submitOrder(firstBody.replace("\"quantity\":\"2\"", "\"quantity\":\"3\""));
         assertEquals(409, conflict.statusCode(), conflict.body());
-        assertPublishedMatchingResults(List.of(firstOrder, secondOrder));
     }
 
     private static void assertPublishedMatchingResults(List<UUID> orderIds) throws Exception {
@@ -479,10 +479,10 @@ class PlatformIT {
             }
         }
 
-        assertReceivedMatchingResults(orderIds, seen);
+        assertAppliedMatchingResults(orderIds, seen);
     }
 
-    private static void assertReceivedMatchingResults(List<UUID> orderIds, Map<UUID, String> events) throws Exception {
+    private static void assertAppliedMatchingResults(List<UUID> orderIds, Map<UUID, String> events) throws Exception {
         String consumer = "ledger-matching-results-v1";
         Instant deadline = Instant.now().plusSeconds(20);
         Map<UUID, Instant> receivedAt = new HashMap<>();
@@ -492,7 +492,7 @@ class PlatformIT {
             receivedAt.clear();
 
             try (var connection = databaseConnection(); var statement = connection.prepareStatement(
-                    "select order_id, event_id, payload::text, payload_hash, status, received_at, applied_at from ledger_matching_inbox where consumer = ? and order_id in (?, ?)")) {
+                    "select order_id, event_id, payload::text, payload_hash, status, received_at, applied_at from ledger_matching_inbox where consumer = ? and order_id in (?, ?) and status = 'APPLIED'")) {
                 statement.setString(1, consumer);
                 statement.setObject(2, orderIds.get(0));
                 statement.setObject(3, orderIds.get(1));
@@ -504,8 +504,8 @@ class PlatformIT {
                         assertEquals(event.eventId(), rows.getObject("event_id", UUID.class));
                         assertEquals(codec.canonicalize(events.get(orderId)), codec.canonicalize(rows.getString("payload")));
                         assertEquals(codec.payloadHash(events.get(orderId)), rows.getString("payload_hash"));
-                        assertEquals("RECEIVED", rows.getString("status"));
-                        assertNull(rows.getObject("applied_at"));
+                        assertEquals("APPLIED", rows.getString("status"));
+                        assertNotNull(rows.getObject("applied_at"));
                         receivedAt.put(orderId, rows.getObject("received_at", java.time.OffsetDateTime.class).toInstant());
                     }
                 }
@@ -551,6 +551,27 @@ class PlatformIT {
         }
 
         assertTrue(committed, "Ledger must acknowledge a duplicate after verifying its durable receipt");
+
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                "select t.quantity, t.price, b.filled_quantity, b.status, s.status, rb.remaining_amount, rs.remaining_amount "
+                        + "from trades t join orders b on b.id = t.buy_order_id join orders s on s.id = t.sell_order_id "
+                        + "join fund_reservation rb on rb.order_id = b.id join fund_reservation rs on rs.order_id = s.id "
+                        + "where b.id = ? and s.id = ?")) {
+            statement.setObject(1, orderIds.get(0));
+            statement.setObject(2, orderIds.get(1));
+
+            try (var rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(0, BigDecimal.ONE.compareTo(rows.getBigDecimal(1)));
+                assertEquals(0, new BigDecimal("100").compareTo(rows.getBigDecimal(2)));
+                assertEquals(0, BigDecimal.ONE.compareTo(rows.getBigDecimal(3)));
+                assertEquals("PARTIALLY_FILLED", rows.getString(4));
+                assertEquals("FILLED", rows.getString(5));
+                assertEquals(0, new BigDecimal("100").compareTo(rows.getBigDecimal(6)));
+                assertEquals(0, BigDecimal.ZERO.compareTo(rows.getBigDecimal(7)));
+                assertFalse(rows.next(), "A replay must not insert a second trade");
+            }
+        }
 
         try (var connection = databaseConnection(); var statement = connection.prepareStatement(
                 "select count(*), min(received_at), max(received_at) from ledger_matching_inbox where consumer = ? and order_id = ?")) {

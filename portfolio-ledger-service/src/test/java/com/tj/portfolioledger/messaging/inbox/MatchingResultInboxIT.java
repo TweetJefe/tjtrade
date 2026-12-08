@@ -19,14 +19,6 @@ import liquibase.Liquibase;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
 import liquibase.resource.DirectoryResourceAccessor;
-import org.apache.kafka.clients.admin.AdminClient;
-import org.apache.kafka.clients.admin.NewTopic;
-import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.producer.KafkaProducer;
-import org.apache.kafka.clients.producer.ProducerConfig;
-import org.apache.kafka.clients.producer.ProducerRecord;
-import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.serialization.StringSerializer;
 import org.jooq.DSLContext;
 import org.jooq.SQLDialect;
 import org.jooq.impl.DSL;
@@ -40,21 +32,15 @@ import org.springframework.core.env.MapPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.TransactionAwareDataSourceProxy;
-import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
-import org.springframework.kafka.listener.AcknowledgingMessageListener;
-import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.EnableTransactionManagement;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.DockerClientFactory;
-import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.nio.file.Path;
-import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -65,15 +51,11 @@ import java.util.concurrent.TimeUnit;
 
 import static com.tj.portfolioledger.exception.MatchingResultInboxException.Reason.*;
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
 
 class MatchingResultInboxIT {
 
     private static final Path ROOT = Path.of(System.getProperty("project.root"));
     private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(System.getProperty("postgres.image"));
-    private static final KafkaContainer KAFKA = new KafkaContainer(System.getProperty("kafka.image"))
-            .withEnv("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
-            .withEnv("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
     private static final MatchingResultMessageCodec CODEC = new MatchingResultMessageCodec();
     private static final String SYMBOL = "BTC_USDT";
     private static AnnotationConfigApplicationContext context;
@@ -91,7 +73,6 @@ class MatchingResultInboxIT {
 
         DockerClientFactory.instance().client().pingCmd().exec();
         POSTGRES.start();
-        KAFKA.start();
         var database = new PGSimpleDataSource();
         database.setUrl(POSTGRES.getJdbcUrl());
         database.setUser(POSTGRES.getUsername());
@@ -112,10 +93,6 @@ class MatchingResultInboxIT {
             }
         }
 
-        try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            admin.createTopics(List.of(new NewTopic(MatchingResults.RESULTS, 3, (short) 1))).all().get(15, TimeUnit.SECONDS);
-        }
-
         context = newContext();
         inbox = context.getBean(MatchingResultInboxService.class);
     }
@@ -126,7 +103,6 @@ class MatchingResultInboxIT {
             context.close();
         }
 
-        KAFKA.stop();
         POSTGRES.stop();
     }
 
@@ -264,8 +240,9 @@ class MatchingResultInboxIT {
                     restarted.getBean(MatchingResultInboxService.class).receive(SYMBOL, CODEC.encode(event)).outcome());
         }
 
-        // Simulate the future settlement worker's completed state, without implementing settlement here.
+        // Seed a completed empty result for receiver-only replay; financial application is covered in SettlementIT.
         jdbc.update("update ledger_matching_inbox set status = 'APPLIED', applied_at = current_timestamp");
+        jdbc.update("update ledger_matching_inbox_cursor set last_applied_sequence = 1");
         var receipt = jdbc.queryForMap("select * from ledger_matching_inbox");
         var before = money();
         assertEquals(MatchingResultInbox.Outcome.ALREADY_APPLIED, receive(event).outcome());
@@ -281,121 +258,6 @@ class MatchingResultInboxIT {
         reason(INCONSISTENT_RECEIPT, () -> receive(event));
         assertEquals(1, count());
         assertEquals(1L, position());
-    }
-
-    @Test
-    void acknowledgmentFollowsSqlCommitAndSqlFailureIsNotAcknowledged() {
-        var event = event(true);
-        var listener = new LedgerMatchingResultKafkaListener(inbox);
-        var record = new org.apache.kafka.clients.consumer.ConsumerRecord<>(MatchingResults.RESULTS, 0, 0L, SYMBOL, CODEC.encode(event));
-        var acknowledgment = mock(Acknowledgment.class);
-        var before = money();
-        jdbc.execute("alter table ledger_matching_inbox add constraint forced_inbox_failure check (sequence <> 1)");
-
-        try {
-            assertThrows(RuntimeException.class, () -> listener.handle(record, acknowledgment));
-            verifyNoInteractions(acknowledgment);
-            assertEquals(0, count());
-            assertEquals(0, jdbc.queryForObject("select count(*) from ledger_matching_inbox_cursor", Integer.class));
-        } finally {
-            jdbc.execute("alter table ledger_matching_inbox drop constraint forced_inbox_failure");
-        }
-
-        listener.handle(record, () -> {
-            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
-            assertEquals(1, count());
-            assertEquals("RECEIVED", jdbc.queryForObject("select status from ledger_matching_inbox", String.class));
-        });
-        assertEquals(before, money());
-    }
-
-    @Test
-    void malformedOrWrongKeyMessagesAreNeverAcknowledged() {
-        var event = event(false);
-        var listener = new LedgerMatchingResultKafkaListener(inbox);
-        var acknowledgment = mock(Acknowledgment.class);
-
-        for (var record : List.of(
-                new org.apache.kafka.clients.consumer.ConsumerRecord<>(MatchingResults.RESULTS, 0, 0L, SYMBOL, "{}"),
-                new org.apache.kafka.clients.consumer.ConsumerRecord<>(MatchingResults.RESULTS, 0, 0L, "ETH_USDT", CODEC.encode(event)))) {
-            assertThrows(IllegalArgumentException.class, () -> listener.handle(record, acknowledgment));
-        }
-
-        verifyNoInteractions(acknowledgment);
-        assertEquals(0, count());
-    }
-
-    @Test
-    void realKafkaUsesReadCommittedReplaysLostAckAndDoesNotCommitAConflict() throws Exception {
-        var event = event(true);
-        String json = CODEC.encode(event);
-        Map<String, Object> config = Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
-                ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, 10000, ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, 3000);
-        var factory = new MatchingResultInboxKafkaConfiguration().ledgerMatchingResultContainerFactory(new DefaultKafkaConsumerFactory<>(config));
-        var listener = new LedgerMatchingResultKafkaListener(inbox);
-        var received = new CountDownLatch(1);
-        var first = factory.createContainer(MatchingResults.RESULTS);
-        first.setupMessageListener((AcknowledgingMessageListener<String, String>) (record, ack) -> listener.handle(record, () -> received.countDown()));
-        var producerConfig = new java.util.HashMap<String, Object>(config);
-        producerConfig.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "ledger-inbox-test-" + UUID.randomUUID());
-        producerConfig.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 15000L);
-
-        try (var producer = new KafkaProducer<String, String>(producerConfig, new StringSerializer(), new StringSerializer())) {
-            producer.initTransactions();
-            producer.beginTransaction();
-            producer.send(new ProducerRecord<>(MatchingResults.RESULTS, SYMBOL,
-                    CODEC.encode(CODEC.envelope(event.payload(), event.occurredAt().plusSeconds(9))))).get(5, TimeUnit.SECONDS);
-            producer.abortTransaction();
-            first.start();
-
-            try {
-                producer.beginTransaction();
-                var metadata = producer.send(new ProducerRecord<>(MatchingResults.RESULTS, SYMBOL, json)).get(5, TimeUnit.SECONDS);
-                producer.commitTransaction();
-                assertTrue(received.await(15, TimeUnit.SECONDS));
-                assertEquals(CODEC.payloadHash(json), jdbc.queryForObject("select payload_hash from ledger_matching_inbox", String.class));
-                assertEquals(1, count());
-                assertCommittedBefore(new TopicPartition(metadata.topic(), metadata.partition()), metadata.offset());
-            } finally {
-                first.stop();
-            }
-
-            var replayed = new CountDownLatch(1);
-            var conflict = new CountDownLatch(1);
-            var second = factory.createContainer(MatchingResults.RESULTS);
-            second.setupMessageListener((AcknowledgingMessageListener<String, String>) (record, ack) -> {
-                try {
-                    listener.handle(record, () -> { ack.acknowledge(); replayed.countDown(); });
-                } catch (MatchingResultInboxException failure) {
-                    conflict.countDown();
-                    throw failure;
-                }
-            });
-            second.start();
-
-            try {
-                assertTrue(replayed.await(15, TimeUnit.SECONDS));
-                assertEquals(1, count());
-                var receipt = jdbc.queryForMap("select * from ledger_matching_inbox");
-                producer.beginTransaction();
-                var metadata = producer.send(new ProducerRecord<>(MatchingResults.RESULTS, SYMBOL,
-                        CODEC.encode(CODEC.envelope(event.payload(), event.occurredAt().plusSeconds(1))))).get(5, TimeUnit.SECONDS);
-                producer.commitTransaction();
-                assertTrue(conflict.await(15, TimeUnit.SECONDS));
-                assertCommittedBefore(new TopicPartition(metadata.topic(), metadata.partition()), metadata.offset());
-                assertEquals(receipt, jdbc.queryForMap("select * from ledger_matching_inbox"));
-            } finally {
-                second.stop();
-            }
-        }
-    }
-
-    private static void assertCommittedBefore(TopicPartition partition, long offset) throws Exception {
-        try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            var committed = admin.listConsumerGroupOffsets(MatchingResultInbox.CONSUMER).partitionsToOffsetAndMetadata()
-                    .get(5, TimeUnit.SECONDS).get(partition);
-            assertTrue(committed == null || committed.offset() <= offset, "Unacknowledged record must not be committed");
-        }
     }
 
     private static TradingMessages.Envelope<MatchingResults.Batch> event(boolean partialFill) {

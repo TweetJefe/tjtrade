@@ -56,17 +56,7 @@ public class MatchingResultInboxService {
 
     private MatchingResultInbox.Result duplicate(LedgerMatchingInboxRecord receipt,
             TradingMessages.Envelope<MatchingResults.Batch> event, String hash, long position) {
-        var stored = codec.decode(receipt.getPayload().data());
-
-        if (!MatchingResultInbox.CONSUMER.equals(receipt.getConsumer())
-                || !codec.payloadHash(receipt.getPayload().data()).equals(receipt.getPayloadHash())
-                || !receipt.getEventId().equals(stored.eventId())
-                || !receipt.getCommandEventId().equals(stored.payload().commandEventId())
-                || !receipt.getOrderId().equals(stored.payload().orderId())
-                || !receipt.getSymbol().equals(stored.aggregateKey()) || receipt.getSequence() != stored.sequence()
-                || receipt.getSchemaVersion() != stored.schemaVersion()) {
-            throw failure(INCONSISTENT_RECEIPT, "Stored Inbox receipt has inconsistent content or receive history");
-        }
+        validateStored(receipt);
 
         if (!hash.equals(receipt.getPayloadHash()) || !event.aggregateKey().equals(receipt.getSymbol())
                 || event.sequence() != receipt.getSequence()) {
@@ -84,6 +74,30 @@ public class MatchingResultInboxService {
         };
 
         return new MatchingResultInbox.Result(event.eventId(), outcome);
+    }
+
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public TradingMessages.Envelope<MatchingResults.Batch> validateForSettlement(LedgerMatchingInboxRecord receipt) {
+        var stored = validateStored(receipt);
+        requireOriginalCommand(stored);
+
+        return stored;
+    }
+
+    private TradingMessages.Envelope<MatchingResults.Batch> validateStored(LedgerMatchingInboxRecord receipt) {
+        var stored = codec.decode(receipt.getPayload().data());
+
+        if (!MatchingResultInbox.CONSUMER.equals(receipt.getConsumer())
+                || !codec.payloadHash(receipt.getPayload().data()).equals(receipt.getPayloadHash())
+                || !receipt.getEventId().equals(stored.eventId())
+                || !receipt.getCommandEventId().equals(stored.payload().commandEventId())
+                || !receipt.getOrderId().equals(stored.payload().orderId())
+                || !receipt.getSymbol().equals(stored.aggregateKey()) || receipt.getSequence() != stored.sequence()
+                || receipt.getSchemaVersion() != stored.schemaVersion()) {
+            throw failure(INCONSISTENT_RECEIPT, "Stored Inbox receipt has inconsistent content or receive history");
+        }
+
+        return stored;
     }
 
     private void requireOriginalCommand(TradingMessages.Envelope<MatchingResults.Batch> event) {
