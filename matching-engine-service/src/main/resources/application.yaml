@@ -7,8 +7,8 @@ spring:
       enabled: true
   datasource:
     url: ${MATCHING_DB_URL:jdbc:postgresql://localhost:5435/tjtrade_db}
-    username: ${MATCHING_DB_USER:postgres}
-    password: ${MATCHING_DB_PASSWORD:postgres}
+    username: ${MATCHING_DB_USER:tjtrade_matching}
+    password: ${MATCHING_DB_PASSWORD}
   liquibase:
     enabled: false
   application:

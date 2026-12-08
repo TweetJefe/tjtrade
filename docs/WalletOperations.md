@@ -56,12 +56,14 @@ See WalletBalanceEvents.md for the event contract, recovery and delivery semanti
 
 ## Legacy migration and external payments
 
-All legacy account HTTP routes now return 410, including wallet creation and balance reads.
-Their deposit/withdrawal service and repository methods have been removed.
+The Gateway and ledger return 410 for all legacy account HTTP routes. Direct user-service
+account routes return 404 after removal of AccountController. The user-service account
+model, request DTOs, financial exceptions, service/repository implementation and Kafka
+handlers have been removed. Its runtime jOOQ models cover users only.
 The Gateway routes financial requests to the ledger wallet API. WalletApi.md describes the
-authenticated client contract and same-wallet funding/reservation flow. Legacy accounts are not wallet identifiers. Their balances
-are not automatically copied. Migrating existing legacy funds and retiring the remaining
-legacy reservation/settlement paths require a separate controlled cutover.
+authenticated client contract and same-wallet funding/reservation flow.
+Legacy accounts are not wallet identifiers. The accounts table and its migrations remain
+available for reconciliation; balances are not automatically copied.
 
 For a future separate identity database, replace the shared user-row status lock with a
 defined lifecycle protocol. Do not retain direct cross-service SQL access after that split.

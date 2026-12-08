@@ -78,9 +78,11 @@ class PlatformIT {
             POSTGRES.start();
             REDIS.start();
             KAFKA.start();
+            DatabaseRoles.provision(POSTGRES, ROOT);
             migrate("user-service");
             migrate("portfolio-ledger-service");
             migrate("matching-engine-service");
+            DatabaseRoles.applyGrants(POSTGRES, ROOT);
             userGrpc = freePort();
             ledgerGrpc = freePort();
             for (String module : List.of("user-service", "portfolio-ledger-service", "order-risk-service",
@@ -94,7 +96,7 @@ class PlatformIT {
     }
 
     private static void migrate(String module) throws Exception {
-        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+        try (var connection = DatabaseRoles.connect(POSTGRES, "tjtrade_migration");
              var resources = new DirectoryResourceAccessor(ROOT.resolve(module).resolve("src/main/resources"))) {
             var database = DatabaseFactory.getInstance().findCorrectDatabaseImplementation(new JdbcConnection(connection));
             try (var migration = new Liquibase("db/changelog/db.changelog-master.xml", resources, database)) {
@@ -115,8 +117,7 @@ class PlatformIT {
         Files.createDirectories(log.getParent());
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xmx256m", "-jar", ROOT.resolve(module + "/target/" + module + "-" + System.getProperty("project.version") + "-exec.jar").toString(),
-                "--server.port=" + port, "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
-                "--spring.datasource.username=" + POSTGRES.getUsername(), "--spring.datasource.password=" + POSTGRES.getPassword(),
+                "--server.port=" + port,
                 "--spring.data.redis.host=" + REDIS.getHost(), "--spring.data.redis.port=" + REDIS.getMappedPort(6379),
                 "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
                 "--tjtrade.grpc.deadline=10s", "--spring.kafka.consumer.auto-offset-reset=earliest", "--spring.liquibase.enabled=false"));
@@ -140,6 +141,28 @@ class PlatformIT {
             command.add("--spring.kafka.consumer.properties.heartbeat.interval.ms=3000");
         }
         var builder = new ProcessBuilder(command).directory(ROOT.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
+        String databasePrefix = switch (module) {
+            case "user-service" -> "USER";
+            case "portfolio-ledger-service" -> "LEDGER";
+            case "matching-engine-service" -> "MATCHING";
+            default -> null;
+        };
+
+        // Keep host datasource overrides and deployment secrets out of the application processes.
+        for (String key : List.copyOf(builder.environment().keySet())) {
+            if (key.startsWith("SPRING_DATASOURCE_") || key.startsWith("TJTRADE_MIGRATION_")
+                    || key.startsWith("POSTGRES_") || key.startsWith("USER_DB_")
+                    || key.startsWith("LEDGER_DB_") || key.startsWith("MATCHING_DB_")) {
+                builder.environment().remove(key);
+            }
+        }
+
+        if (databasePrefix != null) {
+            builder.environment().put(databasePrefix + "_DB_URL", POSTGRES.getJdbcUrl());
+            builder.environment().put(databasePrefix + "_DB_PASSWORD", DatabaseRoles.PASSWORD);
+            builder.environment().remove(databasePrefix + "_DB_USER");
+        }
+
         builder.environment().put("USER_HTTP_URI", "http://localhost:" + PORTS.get("user-service"));
         builder.environment().put("RISK_HTTP_URI", "http://localhost:" + PORTS.get("order-risk-service"));
         builder.environment().put("LEDGER_HTTP_URI", "http://localhost:" + PORTS.get("portfolio-ledger-service"));
@@ -183,6 +206,24 @@ class PlatformIT {
         }
     }
 
+    @Test
+    void databasePoolsUseIsolatedRuntimeLogins() throws Exception {
+        try (var connection = databaseConnection(); var statement = connection.createStatement();
+             var result = statement.executeQuery("""
+                     select distinct usename from pg_stat_activity
+                     where datname = current_database() and pid <> pg_backend_pid() and backend_type = 'client backend'
+                     """)) {
+            var logins = new java.util.HashSet<String>();
+
+            while (result.next()) {
+                logins.add(result.getString(1));
+            }
+
+            assertEquals(new java.util.HashSet<>(DatabaseRoles.RUNTIME), logins,
+                    "Packaged applications must use runtime logins, never administrator or migration credentials");
+        }
+    }
+
     private ManagedChannel tlsChannel(int port) throws Exception {
         return NettyChannelBuilder.forAddress("localhost", port)
                 .sslContext(GrpcSslContexts.forClient().trustManager(ROOT.resolve("integration-tests/src/test/resources/tls/server.crt").toFile()).build()).build();
@@ -210,7 +251,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(14, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(15, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }

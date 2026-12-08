@@ -45,15 +45,11 @@ public class WalletOperationRepository {
     }
 
     public boolean ownerIsActive(UUID userId) {
-        // The current deployment shares the users schema. This lock serializes status changes with funding.
-        var status = DSL.field(DSL.name("status"), String.class);
-        String current = dsl.select(status)
-                .from(DSL.table(DSL.name("users")))
-                .where(DSL.field(DSL.name("id"), UUID.class).eq(userId))
-                .forShare()
-                .fetchOne(status);
+        // The function holds the user row lock until this financial transaction completes.
+        var active = DSL.function(DSL.name("public", "wallet_owner_is_active"), Boolean.class, DSL.val(userId));
 
-        return "ACTIVE".equals(current);
+        return Boolean.TRUE.equals(dsl.select(active)
+                .fetchSingle(active));
     }
 
     public OperationResponse complete(UUID operationId, WalletOperationOutcome outcome, WalletResponse wallet) {

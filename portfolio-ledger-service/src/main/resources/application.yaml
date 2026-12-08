@@ -16,9 +16,9 @@ spring:
   application:
     name: portfolio-ledger-service
   datasource:
-    url: jdbc:postgresql://localhost:5435/tjtrade_db
-    username: postgres
-    password: postgres
+    url: ${LEDGER_DB_URL:jdbc:postgresql://localhost:5435/tjtrade_db}
+    username: ${LEDGER_DB_USER:tjtrade_ledger}
+    password: ${LEDGER_DB_PASSWORD}
     driver-class-name: org.postgresql.Driver
   liquibase:
     change-log: classpath:db/changelog/db.changelog-master.xml
