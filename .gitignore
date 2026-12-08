@@ -38,6 +38,7 @@ build/
 !/docs/*.md
 !/docs/migration-checksums.sha256
 /docs/codstyle.md
+/docs/OrderFlow.md
 
 ### Local secrets ###
 .env
