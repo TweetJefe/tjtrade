@@ -108,5 +108,9 @@ public class OrderPlacedMessageCodec {
                 || !message.occurredAt().equals(payload.timestamp())) {
             throw new IllegalArgumentException("Invalid order command payload");
         }
+
+        TradingDecimalRules.requireSymbol(payload.symbol());
+        TradingDecimalRules.requirePrice(payload.price());
+        TradingDecimalRules.requireQuantity(payload.quantity());
     }
 }

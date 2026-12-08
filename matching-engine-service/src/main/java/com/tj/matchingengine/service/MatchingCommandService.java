@@ -5,15 +5,16 @@ import com.tj.common.event.MatchingResults;
 import com.tj.common.event.OrderPlacedEvent;
 import com.tj.matchingengine.repository.MatchingRepository;
 import com.tj.messaging.OrderPlacedMessageCodec;
+import com.tj.messaging.MatchingResultIds;
+import com.tj.messaging.MatchingResultMessageCodec;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
-import tools.jackson.databind.cfg.DateTimeFeature;
-import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.UUID;
 
@@ -23,9 +24,7 @@ public class MatchingCommandService {
 
     private final MatchingRepository repository;
     private final OrderPlacedMessageCodec codec = new OrderPlacedMessageCodec();
-    private final JsonMapper resultMapper = JsonMapper.builder()
-            .disable(DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)
-            .build();
+    private final MatchingResultMessageCodec resultCodec = new MatchingResultMessageCodec();
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public boolean apply(String key, String json) {
@@ -62,6 +61,7 @@ public class MatchingCommandService {
         repository.insertOrder(message);
         BigDecimal remaining = order.quantity();
         var fills = new ArrayList<MatchingResults.Fill>();
+        Instant executedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
 
         for (var maker : repository.matchingMakers(order)) {
             if (remaining.signum() == 0) {
@@ -71,29 +71,25 @@ public class MatchingCommandService {
             BigDecimal quantity = remaining.min(maker.remainingQuantity());
             boolean incomingBuy = order.side() == OrderSide.BUY;
             fills.add(new MatchingResults.Fill(
-                    identity(message.eventId() + ":" + maker.orderId()),
+                    MatchingResultIds.tradeId(message.eventId(), maker.orderId()),
                     incomingBuy ? order.orderId() : maker.orderId(),
                     incomingBuy ? maker.orderId() : order.orderId(),
                     incomingBuy ? order.userId() : maker.userId(),
                     incomingBuy ? maker.userId() : order.userId(),
-                    maker.price(), quantity, message.occurredAt()
+                    maker.price(), quantity, executedAt
             ));
             repository.fill(maker.orderId(), quantity);
             repository.fill(order.orderId(), quantity);
             remaining = remaining.subtract(quantity);
         }
 
-        UUID resultId = identity("matching-result:" + message.eventId());
+        UUID resultId = MatchingResultIds.eventId(message.eventId());
         var result = new MatchingResults.Batch(resultId, message.eventId(), order.orderId(), key,
                 message.sequence(), remaining, fills);
-        repository.saveResult(resultId, message.eventId(), key, message.sequence(), resultMapper.writeValueAsString(result));
+        repository.saveResult(resultId, message.eventId(), key, message.sequence(), resultCodec.encodeBatch(result));
         repository.recordReceipt(message, hash);
         repository.advance(key, position);
 
         return true;
-    }
-
-    private UUID identity(String value) {
-        return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8));
     }
 }

@@ -38,10 +38,10 @@ public class RiskCheckRequest {
     private OrderType type;
     @NotNull
     @Positive
-    @Schema(description = "Positive limit price", example = "100", requiredMode = Schema.RequiredMode.REQUIRED)
+    @Schema(description = "Positive limit price, a multiple of 0.01 and below 10000000000; off-grid values are rejected", example = "100", requiredMode = Schema.RequiredMode.REQUIRED)
     private BigDecimal price;
     @NotNull
     @Positive
-    @Schema(description = "Positive base-asset quantity", example = "2", requiredMode = Schema.RequiredMode.REQUIRED)
+    @Schema(description = "Positive base-asset quantity, a multiple of 0.000001 and below 10000000000; off-grid values are rejected", example = "2", requiredMode = Schema.RequiredMode.REQUIRED)
     private BigDecimal quantity;
 }

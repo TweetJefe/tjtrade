@@ -7,6 +7,10 @@ import java.util.UUID;
 
 public final class MatchingResults {
 
+    public static final String RESULTS = "matching.results.v1";
+    public static final String MATCHING_COMPLETED = "MatchingCompleted";
+    public static final int SCHEMA_VERSION = 1;
+
     private MatchingResults() {
     }
 

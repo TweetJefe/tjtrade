@@ -1,5 +1,7 @@
 package com.tj.matchingengine.repository;
 
+import com.tj.messaging.MatchingResultIds;
+import com.tj.messaging.MatchingResultMessageCodec;
 import com.tj.common.enums.OrderSide;
 import com.tj.common.event.OrderPlacedEvent;
 import com.tj.common.event.TradingMessages;
@@ -24,6 +26,7 @@ public class MatchingRepository {
     public static final String CONSUMER = "matching-orders-v1";
 
     private final JdbcTemplate jdbc;
+    private final MatchingResultMessageCodec resultCodec = new MatchingResultMessageCodec();
 
     public long lockMarket(String symbol) {
         jdbc.update("insert into matching_market (symbol) values (?) on conflict (symbol) do nothing", symbol);
@@ -40,14 +43,20 @@ public class MatchingRepository {
     }
 
     public void requireResult(UUID eventId, String symbol, long sequence, UUID orderId) {
-        int count = jdbc.queryForObject("""
-                select count(*) from matching_result_outbox
-                where command_event_id = ? and symbol = ? and sequence = ? and schema_version = 1
-                  and payload->>'orderId' = ? and payload->>'commandEventId' = ?
-                """, Integer.class, eventId, symbol, sequence, orderId.toString(), eventId.toString());
+        var results = jdbc.queryForList("""
+                select payload::text from matching_result_outbox
+                where event_id = ? and command_event_id = ? and symbol = ? and sequence = ? and schema_version = 1
+                """, String.class, MatchingResultIds.eventId(eventId), eventId, symbol, sequence);
 
-        if (count != 1) {
+        if (results.size() != 1) {
             throw new IllegalStateException("Matching receipt has no consistent durable result");
+        }
+
+        var result = resultCodec.decodeBatch(results.getFirst());
+
+        if (!eventId.equals(result.commandEventId()) || !symbol.equals(result.symbol())
+                || sequence != result.sequence() || !orderId.equals(result.orderId())) {
+            throw new IllegalStateException("Stored matching result conflicts with its receipt");
         }
     }
 

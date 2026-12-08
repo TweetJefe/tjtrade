@@ -314,6 +314,8 @@ class AcceptOrderIT {
         }
 
         invalid.add(command(UUID.randomUUID(), userId, OrderSide.BUY, "0.00000001", "0.1"));
+        invalid.add(command(UUID.randomUUID(), userId, OrderSide.BUY, "100.001", "1"));
+        invalid.add(command(UUID.randomUUID(), userId, OrderSide.SELL, "100", "0.0000001"));
 
         for (String symbol : List.of("", "BTC", "BTC-USDT", "BTC_USDT_EXTRA", "btc_usdt", "BTC_BTC", "A".repeat(20) + "_B")) {
             invalid.add(new AcceptOrderCommand(UUID.randomUUID(), userId, symbol,

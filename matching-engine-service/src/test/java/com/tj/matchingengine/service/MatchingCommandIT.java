@@ -6,6 +6,8 @@ import com.tj.common.event.OrderPlacedEvent;
 import com.tj.common.event.TradingMessages;
 import com.tj.matchingengine.repository.MatchingRepository;
 import com.tj.messaging.OrderPlacedMessageCodec;
+import com.tj.messaging.MatchingResultMessageCodec;
+import com.tj.messaging.MatchingResultIds;
 import liquibase.Contexts;
 import liquibase.LabelExpression;
 import liquibase.Liquibase;
@@ -246,6 +248,78 @@ class MatchingCommandIT {
 
         assertThrows(IllegalArgumentException.class, () -> listener.handle(invalid, () -> acknowledged.set(true)));
         assertFalse(acknowledged.get());
+    }
+
+    @Test
+    void durableResultsUseTheSharedContractAndPreserveMakerPriceAndProcessingTime() {
+        String symbol = symbol();
+        var seller = command(symbol, 1, OrderSide.SELL, "90", "1");
+        var buyer = command(symbol, 2, OrderSide.BUY, "100", "3");
+        service.apply(symbol, CODEC.encode(seller));
+        Instant before = Instant.now().minusSeconds(1);
+        service.apply(symbol, CODEC.encode(buyer));
+        var codec = new MatchingResultMessageCodec();
+        String stored = jdbc.queryForObject("select payload::text from matching_result_outbox where command_event_id = ?",
+                String.class, buyer.eventId());
+        var batch = codec.decodeBatch(stored);
+        var fill = batch.fills().getFirst();
+        assertEquals(MatchingResultIds.eventId(buyer.eventId()), batch.eventId());
+        assertEquals(MatchingResultIds.tradeId(buyer.eventId(), seller.correlationId()), fill.tradeId());
+        assertEquals(buyer.payload().userId(), fill.buyerUserId());
+        assertEquals(seller.payload().userId(), fill.sellerUserId());
+        assertEquals(0, new BigDecimal("90").compareTo(fill.price()));
+        assertEquals(0, new BigDecimal("2").compareTo(batch.remainingQuantity()));
+        assertFalse(fill.executedAt().isBefore(before));
+        assertFalse(fill.executedAt().isAfter(Instant.now()));
+        assertEquals(0, fill.executedAt().getNano() % 1000);
+        var message = codec.envelope(batch, fill.executedAt());
+        assertEquals(batch.eventId(), codec.decode(symbol, codec.encode(message)).eventId());
+        assertFalse(service.apply(symbol, CODEC.encode(buyer)));
+        assertEquals(stored, jdbc.queryForObject("select payload::text from matching_result_outbox where command_event_id = ?",
+                String.class, buyer.eventId()));
+    }
+
+    @Test
+    void incomingSellUsesRestingBuyPriceAndHasNoRemainingQuantityAfterFullFill() {
+        String symbol = symbol();
+        var buyer = command(symbol, 1, OrderSide.BUY, "105", "2");
+        var seller = command(symbol, 2, OrderSide.SELL, "100", "0.25");
+        service.apply(symbol, CODEC.encode(buyer));
+        service.apply(symbol, CODEC.encode(seller));
+        var codec = new MatchingResultMessageCodec();
+        var batch = codec.decodeBatch(jdbc.queryForObject("select payload::text from matching_result_outbox where command_event_id = ?",
+                String.class, seller.eventId()));
+        assertEquals(0, batch.remainingQuantity().signum());
+        assertEquals(0, new BigDecimal("105").compareTo(batch.fills().getFirst().price()));
+        assertEquals(buyer.correlationId(), batch.fills().getFirst().buyOrderId());
+        assertEquals(seller.correlationId(), batch.fills().getFirst().sellOrderId());
+        assertEquals(0, new BigDecimal("1.75").compareTo(remaining(buyer.correlationId())));
+    }
+
+    @Test
+    void offGridCommandsAreRejectedBeforeAnyMatchingEffects() {
+        String symbol = symbol();
+        var price = CODEC.encode(command(symbol, 1, OrderSide.BUY, "100", "1"))
+                .replace("\"price\":100", "\"price\":100.001");
+        var quantity = CODEC.encode(command(symbol, 1, OrderSide.SELL, "100", "1"))
+                .replace("\"quantity\":1", "\"quantity\":0.0000001");
+        assertThrows(IllegalArgumentException.class, () -> service.apply(symbol, price));
+        assertThrows(IllegalArgumentException.class, () -> service.apply(symbol, quantity));
+        assertEquals(0, count("matching_order", symbol));
+        assertEquals(0, count("matching_inbox", symbol));
+        assertEquals(0, count("matching_result_outbox", symbol));
+    }
+
+    @Test
+    void duplicateCommandRejectsTamperedDurableResult() {
+        String symbol = symbol();
+        var message = command(symbol, 1, OrderSide.BUY, "100", "1");
+        service.apply(symbol, CODEC.encode(message));
+        jdbc.update("update matching_result_outbox set payload = jsonb_set(payload, '{eventId}', to_jsonb(?::text)) where command_event_id = ?",
+                UUID.randomUUID().toString(), message.eventId());
+        assertThrows(IllegalArgumentException.class, () -> service.apply(symbol, CODEC.encode(message)));
+        assertEquals(1, count("matching_order", symbol));
+        assertEquals(1L, jdbc.queryForObject("select last_sequence from matching_market where symbol = ?", Long.class, symbol));
     }
 
     private static TradingMessages.Envelope<OrderPlacedEvent> command(String symbol, long sequence, OrderSide side, String price, String quantity) {

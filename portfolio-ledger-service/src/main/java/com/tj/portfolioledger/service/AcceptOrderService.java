@@ -1,5 +1,6 @@
 package com.tj.portfolioledger.service;
 
+import com.tj.messaging.TradingDecimalRules;
 import com.tj.common.enums.OrderSide;
 import com.tj.common.enums.OrderType;
 import com.tj.portfolioledger.command.AcceptOrderCommand;
@@ -168,6 +169,8 @@ public class AcceptOrderService {
         validateSymbol(command.symbol());
         validateDecimal(command.price(), "Price", ORDER_VALUE_UPPER_BOUND);
         validateDecimal(command.quantity(), "Quantity", ORDER_VALUE_UPPER_BOUND);
+        TradingDecimalRules.requirePrice(command.price());
+        TradingDecimalRules.requireQuantity(command.quantity());
     }
 
     private void validateSymbol(String symbol) {
