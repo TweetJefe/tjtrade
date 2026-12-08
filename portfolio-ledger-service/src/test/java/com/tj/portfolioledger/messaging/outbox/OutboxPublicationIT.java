@@ -152,7 +152,7 @@ class OutboxPublicationIT {
         ));
         assertTrue(coordinator.tryRun(STREAM, EXISTING_MARKET,
                 cursor -> assertEquals(0L, cursor.lastPublishedSequence())));
-        assertEquals(14, jdbc.queryForObject("select count(*) from databasechangelog", Integer.class));
+        assertEquals(15, jdbc.queryForObject("select count(*) from databasechangelog", Integer.class));
     }
 
     @Test

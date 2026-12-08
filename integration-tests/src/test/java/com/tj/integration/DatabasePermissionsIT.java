@@ -26,7 +26,7 @@ class DatabasePermissionsIT {
     private static final UUID WALLET = UUID.randomUUID();
     private static final List<String> FINANCE = List.of("accounts", "wallet_balances", "wallet_operation",
             "orders", "trades", "fund_reservation", "outbox_event", "outbox_sequence",
-            "outbox_publish_cursor", "wallet_balance_outbox");
+            "outbox_publish_cursor", "wallet_balance_outbox", "ledger_matching_inbox", "ledger_matching_inbox_cursor");
 
     @BeforeAll
     static void start() throws Exception {
@@ -152,6 +152,8 @@ class DatabasePermissionsIT {
             denied(ledger, "update matching_result_publish_cursor set last_published_sequence = 0 where false");
             denied(matching, "update wallet_balances set available = 100000 where false");
             denied(matching, "select * from users");
+            denied(matching, "select * from ledger_matching_inbox");
+            denied(matching, "update ledger_matching_inbox_cursor set last_received_sequence = 0 where false");
             denied(matching, "select public.wallet_owner_is_active('" + USER + "')");
 
             try (var statement = ledger.createStatement();

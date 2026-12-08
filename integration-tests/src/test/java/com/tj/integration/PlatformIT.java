@@ -251,7 +251,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(16, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(17, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -475,6 +475,94 @@ class PlatformIT {
                     assertEquals(rows.getObject("created_at", java.time.OffsetDateTime.class).toInstant(), message.occurredAt());
                     assertNotNull(rows.getObject("published_at"));
                     assertEquals(codec.encodeBatch(message.payload()), codec.encodeBatch(codec.decodeBatch(rows.getString("payload"))));
+                }
+            }
+        }
+
+        assertReceivedMatchingResults(orderIds, seen);
+    }
+
+    private static void assertReceivedMatchingResults(List<UUID> orderIds, Map<UUID, String> events) throws Exception {
+        String consumer = "ledger-matching-results-v1";
+        Instant deadline = Instant.now().plusSeconds(20);
+        Map<UUID, Instant> receivedAt = new HashMap<>();
+        var codec = new com.tj.messaging.MatchingResultMessageCodec();
+
+        while (Instant.now().isBefore(deadline)) {
+            receivedAt.clear();
+
+            try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                    "select order_id, event_id, payload::text, payload_hash, status, received_at, applied_at from ledger_matching_inbox where consumer = ? and order_id in (?, ?)")) {
+                statement.setString(1, consumer);
+                statement.setObject(2, orderIds.get(0));
+                statement.setObject(3, orderIds.get(1));
+
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        UUID orderId = rows.getObject("order_id", UUID.class);
+                        var event = codec.decode(events.get(orderId));
+                        assertEquals(event.eventId(), rows.getObject("event_id", UUID.class));
+                        assertEquals(codec.canonicalize(events.get(orderId)), codec.canonicalize(rows.getString("payload")));
+                        assertEquals(codec.payloadHash(events.get(orderId)), rows.getString("payload_hash"));
+                        assertEquals("RECEIVED", rows.getString("status"));
+                        assertNull(rows.getObject("applied_at"));
+                        receivedAt.put(orderId, rows.getObject("received_at", java.time.OffsetDateTime.class).toInstant());
+                    }
+                }
+            }
+
+            if (receivedAt.size() == orderIds.size()) {
+                break;
+            }
+
+            Thread.sleep(100);
+        }
+
+        assertEquals(new java.util.HashSet<>(orderIds), receivedAt.keySet());
+        var properties = new HashMap<String, Object>();
+        properties.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers());
+        properties.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, "platform-inbox-replay-" + UUID.randomUUID());
+        properties.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 15000L);
+        org.apache.kafka.clients.producer.RecordMetadata replay;
+
+        try (var producer = new KafkaProducer<String, String>(properties, new StringSerializer(), new StringSerializer())) {
+            producer.initTransactions();
+            producer.beginTransaction();
+            replay = producer.send(new ProducerRecord<>(com.tj.common.event.MatchingResults.RESULTS,
+                    "BTC_USDT", events.get(orderIds.getFirst()))).get(5, TimeUnit.SECONDS);
+            producer.commitTransaction();
+        }
+
+        boolean committed = false;
+        deadline = Instant.now().plusSeconds(20);
+
+        try (var admin = org.apache.kafka.clients.admin.AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            while (Instant.now().isBefore(deadline)) {
+                var offsets = admin.listConsumerGroupOffsets(consumer).partitionsToOffsetAndMetadata().get(5, TimeUnit.SECONDS);
+                var offset = offsets.get(new org.apache.kafka.common.TopicPartition(replay.topic(), replay.partition()));
+
+                if (offset != null && offset.offset() > replay.offset()) {
+                    committed = true;
+                    break;
+                }
+
+                Thread.sleep(100);
+            }
+        }
+
+        assertTrue(committed, "Ledger must acknowledge a duplicate after verifying its durable receipt");
+
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                "select count(*), min(received_at), max(received_at) from ledger_matching_inbox where consumer = ? and order_id = ?")) {
+            for (UUID orderId : orderIds) {
+                statement.setString(1, consumer);
+                statement.setObject(2, orderId);
+
+                try (var rows = statement.executeQuery()) {
+                    assertTrue(rows.next());
+                    assertEquals(1, rows.getInt(1));
+                    assertEquals(receivedAt.get(orderId), rows.getObject(2, java.time.OffsetDateTime.class).toInstant());
+                    assertEquals(receivedAt.get(orderId), rows.getObject(3, java.time.OffsetDateTime.class).toInstant());
                 }
             }
         }
