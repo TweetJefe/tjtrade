@@ -15,4 +15,5 @@
     <include file="wallet-owner-status.sql" relativeToChangelogFile="true"/>
     <include file="ledger-matching-inbox.sql" relativeToChangelogFile="true"/>
     <include file="ledger-settlement.sql" relativeToChangelogFile="true"/>
+    <include file="order-cancellation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

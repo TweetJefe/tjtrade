@@ -116,6 +116,7 @@
                                         <file name="src/main/resources/db/changelog/wallet-balance-events.sql"/>
                                         <file name="src/main/resources/db/changelog/ledger-matching-inbox.sql"/>
                                         <file name="src/main/resources/db/changelog/ledger-settlement.sql"/>
+                                        <file name="src/main/resources/db/changelog/order-cancellation.sql"/>
                                     </filelist>
                                 </concat>
                                 <!-- Replay table DDL offline; PostgreSQL trigger behavior is verified against real PostgreSQL. -->
@@ -162,7 +163,7 @@
                     <generator>
                         <database>
                             <name>org.jooq.meta.extensions.ddl.DDLDatabase</name>
-                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor|wallet_operation|wallet_balance_outbox|ledger_matching_inbox|ledger_matching_inbox_cursor</includes>
+                            <includes>orders|trades|wallet_balances|fund_reservation|outbox_event|outbox_sequence|outbox_publish_cursor|wallet_operation|wallet_balance_outbox|ledger_matching_inbox|ledger_matching_inbox_cursor|order_cancellation</includes>
                             <forcedTypes>
                                 <forcedType>
                                     <name>JSONB</name>

@@ -12,3 +12,4 @@ b9d6869fb8f673ec85229a3664fc67e618b2d240333d627b8d76a4243be78db7  portfolio-ledg
 65b7b33949aba1e21aebe91470de4bf5c1993976709306bee46a64c196d39789  matching-engine-service/src/main/resources/db/changelog/matching-result-publication.sql
 16128bafc0a1eba37a90b7c9a56e8426562c021e445cadf7beba0031aaefc2eb  portfolio-ledger-service/src/main/resources/db/changelog/ledger-matching-inbox.sql
 17069e5b55052a5ad3ebb85b9e143c5e8eb7da871a3b7dc3211ae26dbee68797  portfolio-ledger-service/src/main/resources/db/changelog/ledger-settlement.sql
+3895820609407fc8d4feb2b4c1879f1ab774c7e43cbbfc9b31d5437df6a16d36  portfolio-ledger-service/src/main/resources/db/changelog/order-cancellation.sql

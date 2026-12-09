@@ -251,7 +251,7 @@ class PlatformIT {
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(18, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(19, result.getInt(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -1119,6 +1119,115 @@ class PlatformIT {
             }
         }
         return result;
+    }
+
+    @Test
+    void cancellationRequestUsesJwtOwnerAndPersistsOneIntentWithoutReleasingFunds() throws Exception {
+        UUID userId = createFundedWallet("1000");
+        UUID orderId = UUID.randomUUID();
+        UUID cancellationId = UUID.randomUUID();
+        String token = walletToken(userId.toString(), Instant.now().plusSeconds(600));
+        // A low-price buy cannot cross the existing BTC_USDT test orders at price 100.
+        var admitted = submitOrder(orderCommand(orderId, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\""));
+        assertEquals(200, admitted.statusCode(), admitted.body());
+        awaitMatching(orderId);
+        String body = "{\"cancellationId\":\"" + cancellationId + "\"}";
+        var first = cancellationHttp("api-gateway", "POST", orderId, "", token, body, null);
+        assertEquals(202, first.statusCode(), first.body());
+        assertEquals("/api/v1/orders/" + orderId + "/cancellations/" + cancellationId, first.headers().firstValue("Location").orElseThrow());
+        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
+        assertEquals("REQUESTED", mapper.readTree(first.body()).get("status").asString());
+        var repeated = cancellationHttp("portfolio-ledger-service", "POST", orderId, "", token, body, null);
+        assertEquals(202, repeated.statusCode(), repeated.body());
+        assertEquals(mapper.readTree(first.body()), mapper.readTree(repeated.body()));
+        var read = cancellationHttp("api-gateway", "GET", orderId, "/" + cancellationId, token, null, null);
+        assertEquals(200, read.statusCode(), read.body());
+        assertEquals(mapper.readTree(first.body()), mapper.readTree(read.body()));
+
+        UUID secondId = UUID.randomUUID();
+        String competingBody = "{\"cancellationId\":\"" + secondId + "\"}";
+        var rejected = cancellationHttp("api-gateway", "POST", orderId, "", token, competingBody, null);
+        assertEquals(409, rejected.statusCode(), rejected.body());
+        assertTrue(rejected.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+        assertEquals("ALREADY_REQUESTED", mapper.readTree(rejected.body()).get("cancellation").get("reason").asString());
+        var replay = cancellationHttp("portfolio-ledger-service", "POST", orderId, "", token, competingBody, null);
+        assertEquals(409, replay.statusCode(), replay.body());
+        assertEquals(mapper.readTree(rejected.body()).get("cancellation"), mapper.readTree(replay.body()).get("cancellation"));
+        var savedRejection = cancellationHttp("api-gateway", "GET", orderId, "/" + secondId, token, null, null);
+        assertEquals(200, savedRejection.statusCode(), savedRejection.body());
+        assertEquals("REJECTED", mapper.readTree(savedRejection.body()).get("status").asString());
+
+        UUID anotherOrder = UUID.randomUUID();
+        assertEquals(200, submitOrder(orderCommand(anotherOrder, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\"")).statusCode());
+        assertEquals(409, cancellationHttp("portfolio-ledger-service", "POST", anotherOrder, "", token, body, null).statusCode());
+        try (var connection = databaseConnection(); var statement = connection.prepareStatement(
+                "select o.status, o.filled_quantity, f.status, f.remaining_amount, w.available, w.locked, "
+                        + "(select count(*) from order_cancellation c where c.order_id=o.id) "
+                        + "from orders o join fund_reservation f on f.order_id=o.id "
+                        + "join wallet_balances w on w.user_id=o.user_id and w.currency='USDT' where o.id=?")) {
+            statement.setObject(1, orderId);
+            try (var rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals("NEW", rows.getString(1));
+                assertEquals(0, BigDecimal.ZERO.compareTo(rows.getBigDecimal(2)));
+                assertEquals("ACTIVE", rows.getString(3));
+                assertEquals(0, BigDecimal.ONE.compareTo(rows.getBigDecimal(4)));
+                assertEquals(0, new BigDecimal("998").compareTo(rows.getBigDecimal(5)));
+                assertEquals(0, new BigDecimal("2").compareTo(rows.getBigDecimal(6)));
+                assertEquals(2, rows.getInt(7));
+            }
+        }
+    }
+
+    @Test
+    void cancellationApiRejectsSpoofedOwnershipInvalidIdentityAndInvalidBodies() throws Exception {
+        UUID owner = createFundedWallet("1000");
+        UUID orderId = UUID.randomUUID();
+        assertEquals(200, submitOrder(orderCommand(orderId, owner, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\"")).statusCode());
+        UUID cancellationId = UUID.randomUUID();
+        String body = "{\"cancellationId\":\"" + cancellationId + "\"}";
+        String ownerToken = walletToken(owner.toString(), Instant.now().plusSeconds(600));
+        String otherToken = walletToken(createUser().toString(), Instant.now().plusSeconds(600));
+
+        for (String module : List.of("api-gateway", "portfolio-ledger-service")) {
+            for (String invalid : new String[]{null, "bad-token", walletToken(owner.toString(), Instant.now().minusSeconds(300)),
+                    walletToken("not-a-uuid", Instant.now().plusSeconds(300))}) {
+                var response = cancellationHttp(module, "POST", orderId, "", invalid, body, owner.toString());
+                assertEquals(401, response.statusCode(), response.body());
+                assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+                assertEquals(401, cancellationHttp(module, "GET", orderId, "/" + cancellationId, invalid, null, owner.toString()).statusCode());
+            }
+
+            assertEquals(404, cancellationHttp(module, "POST", orderId, "", otherToken, body, owner.toString()).statusCode());
+            assertEquals(404, cancellationHttp(module, "POST", UUID.randomUUID(), "", ownerToken, body, null).statusCode());
+            for (String invalid : List.of("{}", "{\"cancellationId\":null}", "{\"cancellationId\":\"bad-id\"}",
+                    body.replace("}", ",\"userId\":\"" + owner + "\"}"))) {
+                assertEquals(400, cancellationHttp(module, "POST", orderId, "", ownerToken, invalid, null).statusCode());
+            }
+        }
+
+        assertEquals(202, cancellationHttp("api-gateway", "POST", orderId, "", ownerToken, body, null).statusCode());
+        for (String module : List.of("api-gateway", "portfolio-ledger-service")) {
+            assertEquals(404, cancellationHttp(module, "GET", orderId, "/" + cancellationId, otherToken, null, owner.toString()).statusCode());
+            assertEquals(404, cancellationHttp(module, "GET", orderId, "/" + UUID.randomUUID(), ownerToken, null, null).statusCode());
+        }
+    }
+
+    private static HttpResponse<String> cancellationHttp(String module, String method, UUID orderId, String suffix,
+                                                         String token, String body, String spoofedOwner) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + PORTS.get(module)
+                + "/api/v1/orders/" + orderId + "/cancellations" + suffix)).timeout(Duration.ofSeconds(15));
+        if (token != null) {
+            request.header("Authorization", "Bearer " + token);
+        }
+        if (spoofedOwner != null) {
+            request.header("X-User-Id", spoofedOwner);
+        }
+        if (body != null) {
+            request.header("Content-Type", "application/json");
+        }
+        return HttpClient.newHttpClient().send(request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private static HttpResponse<String> walletHttp(String module, String method, String suffix, String token, String body) throws Exception {

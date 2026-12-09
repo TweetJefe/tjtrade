@@ -15,6 +15,10 @@ spring:
               uri: ${LEDGER_HTTP_URI:http://localhost:8084}
               predicates:
                 - Path=/api/v1/wallets,/api/v1/wallets/**
+            - id: ledger-orders
+              uri: ${LEDGER_HTTP_URI:http://localhost:8084}
+              predicates:
+                - Path=/api/v1/orders,/api/v1/orders/**
             - id: retired-accounts
               uri: ${LEDGER_HTTP_URI:http://localhost:8084}
               predicates:

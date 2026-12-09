@@ -23,7 +23,7 @@ GRANT SELECT, INSERT, UPDATE ON public.users TO tjtrade_user;
 GRANT SELECT, INSERT, UPDATE ON public.wallet_balances, public.wallet_operation,
     public.orders, public.trades, public.fund_reservation, public.outbox_event,
     public.outbox_sequence, public.outbox_publish_cursor, public.wallet_balance_outbox,
-    public.ledger_matching_inbox, public.ledger_matching_inbox_cursor TO tjtrade_ledger;
+    public.ledger_matching_inbox, public.ledger_matching_inbox_cursor, public.order_cancellation TO tjtrade_ledger;
 GRANT EXECUTE ON FUNCTION public.maintain_wallet_version(), public.append_wallet_balance_event(),
     public.wallet_owner_is_active(uuid) TO tjtrade_ledger;
 GRANT SELECT, INSERT, UPDATE ON public.matching_market, public.matching_order,
