@@ -3,6 +3,9 @@ package com.tj.portfolioledger.messaging.outbox;
 import com.tj.common.enums.OrderSide;
 import com.tj.common.enums.OrderType;
 import com.tj.common.event.TradingMessages;
+import com.tj.messaging.OrderCancellationMessageCodec;
+import com.tj.portfolioledger.repository.OrderCancellationRepository;
+import com.tj.portfolioledger.service.OrderCancellationService;
 import com.tj.portfolioledger.model.Order;
 import com.tj.portfolioledger.repository.OutboxRepository;
 import com.tj.portfolioledger.repository.OutboxPublishCursorRepository;
@@ -15,6 +18,7 @@ import liquibase.resource.DirectoryResourceAccessor;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -128,7 +132,8 @@ class OutboxPublisherIT {
         context.registerBean(FencedCommandProducerFactory.class,
                 () -> new FencedCommandProducerFactory(producerProperties(), "publisher-it"));
         context.register(TransactionConfiguration.class, OutboxRepository.class, OutboxPublishCursorRepository.class,
-                OutboxPublicationCoordinator.class, OrderPlacedMessageCodec.class, OutboxWriter.class, OutboxPublisher.class);
+                OutboxPublicationCoordinator.class, OrderPlacedMessageCodec.class, OutboxWriter.class, OutboxPublisher.class,
+                OrderCancellationRepository.class, OrderCancellationService.class, OrderCancellationOutboxWriter.class);
         context.refresh();
         publisher = context.getBean(OutboxPublisher.class);
         transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
@@ -321,6 +326,171 @@ class OutboxPublisherIT {
         assertEquals(1, values(symbol, 1).size());
     }
 
+    @Test
+    void cancellationKeepsBothIdsAndTheSameKafkaKeyPartitionAndMarketSequence() throws Exception {
+        String symbol = symbol();
+        var order = appendCancellable(symbol);
+        var before = financialState(order.getId());
+        UUID cancellationId = UUID.randomUUID();
+        var service = context.getBean(OrderCancellationService.class);
+        var receipt = service.request(order.getUserId(), order.getId(), cancellationId);
+        UUID following = append(symbol);
+        assertEquals(receipt, service.request(order.getUserId(), order.getId(), cancellationId));
+
+        assertTrue(publisher.publishNext(symbol));
+        // A fresh publisher resumes from the persisted cursor, with no in-memory routing state.
+        assertTrue(publisher(context.getBean(FencedCommandProducerFactory.class)).publishNext(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        assertFalse(publisher.publishNext(symbol));
+        var messages = records(symbol, 3);
+        assertEquals(1, messages.stream().map(ConsumerRecord::partition).distinct().count());
+        assertTrue(messages.stream().allMatch(record -> record.key().equals(symbol)));
+        assertTrue(messages.get(0).offset() < messages.get(1).offset());
+        assertTrue(messages.get(1).offset() < messages.get(2).offset());
+        var placedCodec = context.getBean(OrderPlacedMessageCodec.class);
+        var cancelCodec = new OrderCancellationMessageCodec();
+        var first = placedCodec.decode(messages.get(0).value());
+        var cancellation = cancelCodec.decode(messages.get(1).value());
+        var last = placedCodec.decode(messages.get(2).value());
+        assertEquals(List.of(1L, 2L, 3L), List.of(first.sequence(), cancellation.sequence(), last.sequence()));
+        assertEquals(order.getId(), first.correlationId());
+        assertEquals(following, last.correlationId());
+        assertEquals(cancellationId, cancellation.correlationId());
+        assertEquals(cancellationId, cancellation.payload().cancellationId());
+        assertEquals(order.getId(), cancellation.payload().orderId());
+        assertEquals(order.getUserId(), cancellation.payload().userId());
+        assertEquals(symbol, cancellation.payload().symbol());
+        assertEquals(symbol, cancellation.aggregateKey());
+        assertEquals(receipt.requestedAt().toInstant(), cancellation.payload().requestedAt());
+        assertEquals(cancelCodec.encode(cancellation), messages.get(1).value());
+        assertEquals(receipt, service.request(order.getUserId(), order.getId(), cancellationId));
+        assertEquals(3L, position(symbol));
+        assertEquals(3L, jdbc.queryForObject("select last_sequence from outbox_sequence where aggregate_key=?", Long.class, symbol));
+        assertEquals(3, publishedCount(symbol));
+        assertFalse(publisher.publishNext(symbol));
+        assertEquals(before, financialState(order.getId()));
+    }
+
+    @Test
+    void cancellationKafkaFailureDoesNotAdvanceTheSharedCursorOrSkipToTheNextPlacement() throws Exception {
+        String symbol = symbol();
+        var order = appendCancellable(symbol);
+        UUID cancellationId = UUID.randomUUID();
+        context.getBean(OrderCancellationService.class).request(order.getUserId(), order.getId(), cancellationId);
+        append(symbol);
+        assertTrue(publisher.publishNext(symbol));
+        var failing = publisher(new FencedCommandProducerFactory(Map.of("bootstrap.servers", "127.0.0.1:1"), "publisher-it"));
+        assertThrows(Exception.class, () -> failing.publishNext(symbol));
+        assertEquals(1L, position(symbol));
+        assertEquals(1, publishedCount(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        var messages = values(symbol, 3);
+        assertEquals(cancellationId, new OrderCancellationMessageCodec().decode(messages.get(1)).correlationId());
+        assertEquals(3L, position(symbol));
+    }
+
+    @Test
+    void cancellationSqlReceiptFailureReplaysTheSameEventBeforeTheNextPlacement() throws Exception {
+        String symbol = symbol();
+        var order = appendCancellable(symbol);
+        UUID cancellationId = UUID.randomUUID();
+        context.getBean(OrderCancellationService.class).request(order.getUserId(), order.getId(), cancellationId);
+        append(symbol);
+        assertTrue(publisher.publishNext(symbol));
+        jdbc.execute("alter table outbox_event add constraint forced_cancel_receipt_failure check (correlation_id <> '"
+                + cancellationId + "' or published_at is null)");
+        try {
+            assertThrows(Exception.class, () -> publisher.publishNext(symbol));
+            assertEquals(1L, position(symbol));
+            assertEquals(1, publishedCount(symbol));
+            assertEquals(2, values(symbol, 2).size());
+        } finally {
+            jdbc.execute("alter table outbox_event drop constraint forced_cancel_receipt_failure");
+        }
+        assertTrue(publisher.publishNext(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        var messages = values(symbol, 4);
+        assertEquals(messages.get(1), messages.get(2));
+        var codec = new OrderCancellationMessageCodec();
+        assertEquals(cancellationId, codec.decode(messages.get(1)).correlationId());
+        assertEquals(codec.decode(messages.get(1)).eventId(), codec.decode(messages.get(2)).eventId());
+        assertEquals(3L, position(symbol));
+        assertEquals(3L, jdbc.queryForObject("select last_sequence from outbox_sequence where aggregate_key=?", Long.class, symbol));
+        assertEquals(3, publishedCount(symbol));
+    }
+
+    @Test
+    void cancellationWithCorruptIdentityMetadataOrHashCannotBePublishedOrSkipped() throws Exception {
+        for (String mutation : List.of(
+                "payload_hash='" + "0".repeat(64) + "'",
+                "correlation_id='" + UUID.randomUUID() + "'",
+                "event_type='OrderCancelled'",
+                "schema_version=2",
+                "created_at=created_at + interval '1 second'",
+                "payload=jsonb_set(payload, '{payload,orderId}', to_jsonb('" + UUID.randomUUID() + "'::text))",
+                "payload=jsonb_set(payload, '{aggregateKey}', to_jsonb('OTHER_USDT'::text))")) {
+            String symbol = symbol();
+            var order = appendCancellable(symbol);
+            context.getBean(OrderCancellationService.class).request(order.getUserId(), order.getId(), UUID.randomUUID());
+            append(symbol);
+            assertTrue(publisher.publishNext(symbol));
+            jdbc.update("update outbox_event set " + mutation + " where aggregate_key=? and sequence=2", symbol);
+            assertThrows(Exception.class, () -> publisher.publishNext(symbol), mutation);
+            assertEquals(1L, position(symbol));
+            assertEquals(1, publishedCount(symbol));
+        }
+    }
+
+    @Test
+    void competingPublishersSendOneCancellationWithItsOriginalIdentity() throws Exception {
+        String symbol = symbol();
+        var order = appendCancellable(symbol);
+        UUID cancellationId = UUID.randomUUID();
+        context.getBean(OrderCancellationService.class).request(order.getUserId(), order.getId(), cancellationId);
+        assertTrue(publisher.publishNext(symbol));
+        var start = new CountDownLatch(1);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var a = executor.submit(() -> { start.await(); return publisher.publishNext(symbol); });
+            var b = executor.submit(() -> { start.await(); return publisher.publishNext(symbol); });
+            start.countDown();
+            assertNotEquals(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
+        }
+        var messages = values(symbol, 2);
+        assertEquals(cancellationId, new OrderCancellationMessageCodec().decode(messages.get(1)).payload().cancellationId());
+        assertEquals(2L, position(symbol));
+        assertEquals(2, publishedCount(symbol));
+    }
+
+    private static int publishedCount(String symbol) {
+        return jdbc.queryForObject("select count(*) from outbox_event where aggregate_key=? and published_at is not null",
+                Integer.class, symbol);
+    }
+
+    private static Map<String, Object> financialState(UUID orderId) {
+        return jdbc.queryForMap("select o.status as order_status, o.filled_quantity, f.status as reservation_status, "
+                + "f.remaining_amount, w.available, w.locked, w.wallet_version "
+                + "from orders o join fund_reservation f on f.order_id=o.id "
+                + "join wallet_balances w on w.user_id=o.user_id and w.currency='USDT' where o.id=?", orderId);
+    }
+
+    private static Order appendCancellable(String symbol) {
+        UUID userId = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+        var createdAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var order = Order.builder().id(orderId).userId(userId).symbol(symbol).side(OrderSide.BUY)
+                .type(OrderType.LIMIT).price(new BigDecimal("100")).quantity(BigDecimal.ONE).createdAt(createdAt).build();
+        transaction.executeWithoutResult(status -> {
+            jdbc.update("insert into users(id, email, password_hash) values (?, ?, 'fixture')", userId, userId + "@publisher.test");
+            jdbc.update("insert into wallet_balances(user_id, currency, available, locked) values (?, 'USDT', 900, 100)", userId);
+            jdbc.update("insert into orders(id, user_id, symbol, side, type, price, quantity, created_at) values (?, ?, ?, 'BUY', 'LIMIT', 100, 1, ?)",
+                    orderId, userId, symbol, java.time.OffsetDateTime.ofInstant(createdAt, java.time.ZoneOffset.UTC));
+            jdbc.update("insert into fund_reservation(order_id, user_id, asset, amount, remaining_amount) values (?, ?, 'USDT', 100, 100)", orderId, userId);
+            context.getBean(OutboxWriter.class).appendOrderPlaced(order);
+        });
+        return order;
+    }
+
     private static OutboxPublisher publisher(FencedCommandProducerFactory factory) {
         return new OutboxPublisher(context.getBean(OutboxRepository.class), context.getBean(OutboxPublishCursorRepository.class),
                 context.getBean(OutboxPublicationCoordinator.class), context.getBean(OrderPlacedMessageCodec.class), factory);
@@ -346,9 +516,13 @@ class OutboxPublisherIT {
     }
 
     private static List<String> values(String symbol, int expected) {
+        return records(symbol, expected).stream().map(ConsumerRecord::value).toList();
+    }
+
+    private static List<ConsumerRecord<String, String>> records(String symbol, int expected) {
         Map<String, Object> properties = Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
                 ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false, ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
-        var result = new ArrayList<String>();
+        var result = new ArrayList<ConsumerRecord<String, String>>();
 
         try (var consumer = new KafkaConsumer<>(properties, new StringDeserializer(), new StringDeserializer())) {
             consumer.assign(List.of(new TopicPartition(TradingMessages.MATCHING_COMMANDS, 0),
@@ -359,7 +533,7 @@ class OutboxPublisherIT {
             while (Instant.now().isBefore(limit) && result.size() < expected) {
                 for (var record : consumer.poll(Duration.ofMillis(200))) {
                     if (symbol.equals(record.key())) {
-                        result.add(record.value());
+                        result.add(record);
                     }
                 }
             }

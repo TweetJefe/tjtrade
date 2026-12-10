@@ -1,6 +1,7 @@
 package com.tj.portfolioledger.messaging.outbox;
 
 import com.tj.common.event.TradingMessages;
+import com.tj.messaging.OrderCancellationMessageCodec;
 import com.tj.portfolioledger.jooq.tables.records.OutboxEventRecord;
 import com.tj.portfolioledger.repository.OutboxPublishCursorRepository;
 import com.tj.portfolioledger.repository.OutboxRepository;
@@ -21,6 +22,7 @@ public class OutboxPublisher {
     private final OutboxPublicationCoordinator coordinator;
     private final OrderPlacedMessageCodec codec;
     private final FencedCommandProducerFactory producers;
+    private final OrderCancellationMessageCodec cancellationCodec = new OrderCancellationMessageCodec();
 
     public boolean publishNext(String symbol) throws Exception {
         var published = new AtomicBoolean();
@@ -81,8 +83,25 @@ public class OutboxPublisher {
     }
 
     private String verifiedPayload(OutboxEventRecord event, OutboxPublication.Cursor cursor, long sequence) {
-        var message = codec.decode(event.getPayload().data());
-        String canonical = codec.encode(message);
+        TradingMessages.Envelope<?> message;
+        String canonical;
+        String payloadHash;
+
+        switch (event.getEventType()) {
+            case TradingMessages.ORDER_PLACED -> {
+                var placed = codec.decode(event.getPayload().data());
+                message = placed;
+                canonical = codec.encode(placed);
+                payloadHash = codec.payloadHash(canonical);
+            }
+            case TradingMessages.ORDER_CANCELLATION_REQUESTED -> {
+                var cancellation = cancellationCodec.decode(event.getPayload().data());
+                message = cancellation;
+                canonical = cancellationCodec.encode(cancellation);
+                payloadHash = cancellationCodec.payloadHash(canonical);
+            }
+            default -> throw new IllegalStateException("Unsupported Outbox command type: " + event.getEventType());
+        }
 
         if (event.getPublishedAt() != null || !event.getEventId().equals(message.eventId())
                 || !cursor.stream().equals(message.stream()) || !cursor.aggregateKey().equals(message.aggregateKey())
@@ -90,7 +109,7 @@ public class OutboxPublisher {
                 || event.getSchemaVersion() != message.schemaVersion()
                 || !event.getCorrelationId().equals(message.correlationId())
                 || !event.getCreatedAt().toInstant().equals(message.occurredAt())
-                || !codec.payloadHash(canonical).equals(event.getPayloadHash())) {
+                || !payloadHash.equals(event.getPayloadHash())) {
             throw new IllegalStateException("Outbox command integrity check failed");
         }
 
