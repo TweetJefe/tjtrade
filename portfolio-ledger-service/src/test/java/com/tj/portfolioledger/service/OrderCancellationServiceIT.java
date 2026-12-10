@@ -3,6 +3,13 @@ package com.tj.portfolioledger.service;
 import com.tj.portfolioledger.dto.response.OrderCancellationResponses.*;
 import com.tj.portfolioledger.exception.OrderCancellationException;
 import com.tj.portfolioledger.repository.OrderCancellationRepository;
+import com.tj.portfolioledger.repository.OutboxRepository;
+import com.tj.portfolioledger.repository.OutboxPublishCursorRepository;
+import com.tj.portfolioledger.messaging.outbox.OrderCancellationOutboxWriter;
+import com.tj.portfolioledger.messaging.outbox.OutboxWriter;
+import com.tj.portfolioledger.messaging.outbox.OrderPlacedMessageCodec;
+import com.tj.common.event.TradingMessages;
+import com.tj.messaging.OrderCancellationMessageCodec;
 import liquibase.Contexts;
 import liquibase.LabelExpression;
 import liquibase.Liquibase;
@@ -73,7 +80,9 @@ class OrderCancellationServiceIT {
         context = new AnnotationConfigApplicationContext();
         context.registerBean(DataSource.class, () -> source);
         context.registerBean(DSLContext.class, () -> DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES));
-        context.register(Transactions.class, OrderCancellationRepository.class, OrderCancellationService.class);
+        context.register(Transactions.class, OrderCancellationRepository.class, OrderCancellationService.class,
+                OrderCancellationOutboxWriter.class, OutboxRepository.class, OutboxPublishCursorRepository.class,
+                OutboxWriter.class, OrderPlacedMessageCodec.class);
         context.refresh();
         service = context.getBean(OrderCancellationService.class);
         transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
@@ -107,8 +116,19 @@ class OrderCancellationServiceIT {
         assertEquals(CancellationStatus.REQUESTED, first.status());
         assertNull(first.reason());
         assertNotNull(first.requestedAt());
+        var command = new OrderCancellationMessageCodec().decode(command(cancellationId).get("payload").toString());
+        assertEquals(cancellationId, command.correlationId());
+        assertEquals(cancellationId, command.payload().cancellationId());
+        assertEquals(orderId, command.payload().orderId());
+        assertEquals(userId, command.payload().userId());
+        assertEquals("BTC_USDT", command.aggregateKey());
+        assertEquals(first.requestedAt().toInstant(), command.occurredAt());
+        assertEquals(first.requestedAt().toInstant(), command.payload().requestedAt());
+        var savedCommand = command(cancellationId);
         assertEquals(first, service.request(userId, orderId, cancellationId));
         assertEquals(first, service.find(userId, orderId, cancellationId));
+        assertEquals(savedCommand, command(cancellationId));
+        assertQueue(1, 1);
         assertEquals(1, count());
         assertEquals(before, state());
     }
@@ -162,6 +182,7 @@ class OrderCancellationServiceIT {
             assertEquals(first, service.request(userId, terminal, cancellationId));
             assertEquals(first, service.find(userId, terminal, cancellationId));
         }
+        assertQueue(0, 0);
     }
 
     @Test
@@ -180,6 +201,7 @@ class OrderCancellationServiceIT {
         var results = concurrent(() -> service.request(userId, orderId, cancellationId),
                 () -> service.request(userId, orderId, cancellationId));
         assertEquals(results.get(0), results.get(1));
+        assertQueue(1, 1);
         assertEquals(1, count());
         assertEquals(before, state());
     }
@@ -195,6 +217,7 @@ class OrderCancellationServiceIT {
         assertEquals(RejectionReason.ALREADY_REQUESTED, rejected.reason());
         assertEquals(rejected, service.request(userId, orderId, rejected.cancellationId()));
         assertEquals(2, count());
+        assertQueue(1, 1);
     }
 
     @Test
@@ -239,6 +262,8 @@ class OrderCancellationServiceIT {
             status.setRollbackOnly();
         });
         assertEquals(0, count());
+        assertQueue(0, 0);
+        assertEquals(0, jdbc.queryForObject("select count(*) from outbox_publish_cursor where stream=?", Integer.class, TradingMessages.MATCHING_COMMANDS));
         service.request(userId, orderId, cancellationId);
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> jdbc.update(
                 "insert into order_cancellation(cancellation_id, order_id, user_id, symbol, status) values (?, ?, ?, 'BTC_USDT', 'REQUESTED')",
@@ -248,6 +273,115 @@ class OrderCancellationServiceIT {
                 UUID.randomUUID(), orderId, userId));
         assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> jdbc.update("delete from orders where id=?", orderId));
         assertEquals(1, count());
+    }
+
+    @Test
+    void outboxFailureRollsBackRequestSequenceAndCursor() {
+        var before = state();
+        UUID cancellationId = UUID.randomUUID();
+        jdbc.execute("alter table outbox_event add constraint forced_cancel_failure check (event_type <> 'OrderCancellationRequested')");
+        try {
+            assertThrows(org.jooq.exception.IntegrityConstraintViolationException.class,
+                    () -> service.request(userId, orderId, cancellationId));
+            assertEquals(0, count());
+            assertQueue(0, 0);
+            assertEquals(0, jdbc.queryForObject("select count(*) from outbox_publish_cursor where stream=?",
+                    Integer.class, TradingMessages.MATCHING_COMMANDS));
+            assertEquals(before, state());
+        } finally {
+            jdbc.execute("alter table outbox_event drop constraint forced_cancel_failure");
+        }
+        service.request(userId, orderId, cancellationId);
+        assertQueue(1, 1);
+    }
+
+    @Test
+    void requestAndCommandRemainIdempotentAfterServiceRestart() {
+        UUID cancellationId = UUID.randomUUID();
+        var first = service.request(userId, orderId, cancellationId);
+        var saved = command(cancellationId);
+        var source = context.getBean(DataSource.class);
+        context.close();
+        context = new AnnotationConfigApplicationContext();
+        context.registerBean(DataSource.class, () -> source);
+        context.registerBean(DSLContext.class, () -> DSL.using(new TransactionAwareDataSourceProxy(source), SQLDialect.POSTGRES));
+        context.register(Transactions.class, OrderCancellationRepository.class, OrderCancellationService.class,
+                OrderCancellationOutboxWriter.class, OutboxRepository.class, OutboxPublishCursorRepository.class,
+                OutboxWriter.class, OrderPlacedMessageCodec.class);
+        context.refresh();
+        service = context.getBean(OrderCancellationService.class);
+        transaction = new TransactionTemplate(context.getBean(PlatformTransactionManager.class));
+        assertEquals(first, service.request(userId, orderId, cancellationId));
+        assertEquals(saved, command(cancellationId));
+        assertQueue(1, 1);
+    }
+
+    @Test
+    void retriesCannotReplaceACommandWithConflictingContent() {
+        UUID cancellationId = UUID.randomUUID();
+        service.request(userId, orderId, cancellationId);
+        jdbc.update("update outbox_event set payload_hash=? where correlation_id=?", "0".repeat(64), cancellationId);
+        var saved = command(cancellationId);
+        assertThrows(IllegalStateException.class, () -> service.request(userId, orderId, cancellationId));
+        assertEquals(saved, command(cancellationId));
+        assertQueue(1, 1);
+    }
+
+    @Test
+    void preOutboxRequestsAreQueuedOnceOnPostRetryWithoutChangingTheirReceipt() {
+        UUID cancellationId = UUID.randomUUID();
+        jdbc.update("insert into order_cancellation(cancellation_id, order_id, user_id, symbol, status) values (?, ?, ?, 'BTC_USDT', 'REQUESTED')",
+                cancellationId, orderId, userId);
+        var receipt = service.find(userId, orderId, cancellationId);
+        assertQueue(0, 0);
+        assertEquals(receipt, service.request(userId, orderId, cancellationId));
+        var saved = command(cancellationId);
+        assertEquals(receipt, service.request(userId, orderId, cancellationId));
+        assertEquals(saved, command(cancellationId));
+        assertQueue(1, 1);
+    }
+
+    @Test
+    void independentOrdersShareOneContiguousMarketSequenceUnderConcurrency() throws Exception {
+        UUID other = order("NEW", "0");
+        var results = concurrent(() -> service.request(userId, orderId, UUID.randomUUID()),
+                () -> service.request(userId, other, UUID.randomUUID()));
+        assertTrue(results.stream().allMatch(result -> result.status() == CancellationStatus.REQUESTED));
+        assertQueue(2, 2);
+        assertEquals(List.of(1L, 2L), jdbc.queryForList("select sequence from outbox_event order by sequence", Long.class));
+    }
+
+    @Test
+    void cancellationsAndPlacementsAllocateTheSameMarketSequence() {
+        var writer = context.getBean(OutboxWriter.class);
+        var now = java.time.Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var placed = com.tj.portfolioledger.model.Order.builder().id(orderId).userId(userId)
+                .symbol("BTC_USDT").side(com.tj.common.enums.OrderSide.BUY).type(com.tj.common.enums.OrderType.LIMIT)
+                .price(new java.math.BigDecimal("100")).quantity(java.math.BigDecimal.ONE).createdAt(now).build();
+        transaction.executeWithoutResult(status -> writer.appendOrderPlaced(placed));
+        UUID cancellationId = UUID.randomUUID();
+        service.request(userId, orderId, cancellationId);
+        transaction.executeWithoutResult(status -> writer.appendOrderPlaced(
+                com.tj.portfolioledger.model.Order.builder().id(UUID.randomUUID()).userId(userId)
+                        .symbol("BTC_USDT").side(com.tj.common.enums.OrderSide.BUY).type(com.tj.common.enums.OrderType.LIMIT)
+                        .price(new java.math.BigDecimal("100")).quantity(java.math.BigDecimal.ONE).createdAt(now).build()));
+        assertEquals(List.of("OrderPlaced", "OrderCancellationRequested", "OrderPlaced"),
+                jdbc.queryForList("select event_type from outbox_event order by sequence", String.class));
+        assertEquals(List.of(1L, 2L, 3L), jdbc.queryForList("select sequence from outbox_event order by sequence", Long.class));
+        var saved = command(cancellationId);
+        service.request(userId, orderId, cancellationId);
+        assertEquals(saved, command(cancellationId));
+        assertQueue(3, 3);
+    }
+
+    private Map<String, Object> command(UUID cancellationId) {
+        return jdbc.queryForMap("select * from outbox_event where event_type='OrderCancellationRequested' and correlation_id=?", cancellationId);
+    }
+
+    private void assertQueue(int commands, long lastSequence) {
+        assertEquals(commands, jdbc.queryForObject("select count(*) from outbox_event", Integer.class));
+        assertEquals(lastSequence, jdbc.queryForObject("select coalesce(max(last_sequence), 0) from outbox_sequence where stream=? and aggregate_key='BTC_USDT'",
+                Long.class, TradingMessages.MATCHING_COMMANDS));
     }
 
     private int attempt(CountDownLatch start, UUID targetOrder, UUID cancellationId) {
@@ -293,7 +427,7 @@ class OrderCancellationServiceIT {
 
     private List<List<Map<String, Object>>> state() {
         var result = new ArrayList<List<Map<String, Object>>>();
-        for (String table : List.of("orders", "wallet_balances", "fund_reservation", "trades", "outbox_event", "outbox_sequence", "wallet_balance_outbox")) {
+        for (String table : List.of("orders", "wallet_balances", "fund_reservation", "trades", "wallet_balance_outbox")) {
             result.add(jdbc.queryForList("select * from " + table));
         }
         return result;

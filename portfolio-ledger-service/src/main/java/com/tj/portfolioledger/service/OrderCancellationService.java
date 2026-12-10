@@ -2,6 +2,7 @@ package com.tj.portfolioledger.service;
 
 import com.tj.portfolioledger.dto.response.OrderCancellationResponses.*;
 import com.tj.portfolioledger.exception.OrderCancellationException;
+import com.tj.portfolioledger.messaging.outbox.OrderCancellationOutboxWriter;
 import com.tj.portfolioledger.repository.OrderCancellationRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -15,6 +16,7 @@ import static com.tj.portfolioledger.exception.OrderCancellationException.Reason
 @RequiredArgsConstructor
 public class OrderCancellationService {
     private final OrderCancellationRepository repository;
+    private final OrderCancellationOutboxWriter outbox;
 
     @Transactional(isolation = Isolation.READ_COMMITTED, timeout = 15)
     public CancellationResponse request(UUID userId, UUID orderId, UUID cancellationId) {
@@ -45,6 +47,10 @@ public class OrderCancellationService {
 
         if (!stored.getOrderId().equals(orderId)) {
             throw new OrderCancellationException(IDEMPOTENCY_CONFLICT);
+        }
+
+        if ("REQUESTED".equals(stored.getStatus())) {
+            outbox.ensureRequested(stored);
         }
 
         return repository.response(stored);

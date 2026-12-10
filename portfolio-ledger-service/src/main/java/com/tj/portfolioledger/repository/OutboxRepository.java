@@ -1,6 +1,5 @@
 package com.tj.portfolioledger.repository;
 
-import com.tj.common.event.OrderPlacedEvent;
 import com.tj.common.event.TradingMessages;
 import com.tj.portfolioledger.jooq.tables.records.OutboxEventRecord;
 import lombok.RequiredArgsConstructor;
@@ -36,7 +35,7 @@ public class OutboxRepository {
                 .value1();
     }
 
-    public void insert(TradingMessages.Envelope<OrderPlacedEvent> message, String payload, String payloadHash) {
+    public void insert(TradingMessages.Envelope<?> message, String payload, String payloadHash) {
         int insertedRows = dsl.insertInto(OUTBOX_EVENT)
                 .set(OUTBOX_EVENT.EVENT_ID, message.eventId())
                 .set(OUTBOX_EVENT.STREAM, message.stream())
@@ -53,6 +52,14 @@ public class OutboxRepository {
         if (insertedRows != 1) {
             throw new IllegalStateException("Outbox event was not inserted");
         }
+    }
+
+    public Optional<OutboxEventRecord> findCancellationRequested(UUID cancellationId) {
+        return dsl.selectFrom(OUTBOX_EVENT)
+                .where(OUTBOX_EVENT.STREAM.eq(TradingMessages.MATCHING_COMMANDS))
+                .and(OUTBOX_EVENT.EVENT_TYPE.eq(TradingMessages.ORDER_CANCELLATION_REQUESTED))
+                .and(OUTBOX_EVENT.CORRELATION_ID.eq(cancellationId))
+                .fetchOptional();
     }
 
     public Optional<OutboxEventRecord> findOrderPlaced(UUID orderId) {
