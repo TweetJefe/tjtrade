@@ -9,6 +9,7 @@ public final class MatchingResults {
 
     public static final String RESULTS = "matching.results.v1";
     public static final String MATCHING_COMPLETED = "MatchingCompleted";
+    public static final String CANCELLATION_COMPLETED = "OrderCancellationCompleted";
     public static final int SCHEMA_VERSION = 1;
 
     private MatchingResults() {
@@ -26,6 +27,23 @@ public final class MatchingResults {
         public Batch {
             fills = List.copyOf(fills);
         }
+    }
+
+    public enum CancellationOutcome { CANCELLED, REJECTED }
+    public enum CancellationReason { ORDER_NOT_FOUND, OWNER_MISMATCH, ORDER_FILLED, ORDER_CANCELLED }
+
+    public record Cancellation(
+            UUID eventId,
+            UUID commandEventId,
+            UUID cancellationId,
+            UUID orderId,
+            UUID userId,
+            String symbol,
+            long sequence,
+            CancellationOutcome outcome,
+            CancellationReason reason,
+            BigDecimal cancelledQuantity
+    ) {
     }
 
     public record Fill(

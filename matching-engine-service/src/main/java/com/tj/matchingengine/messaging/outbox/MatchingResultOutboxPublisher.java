@@ -3,6 +3,8 @@ package com.tj.matchingengine.messaging.outbox;
 import com.tj.common.event.MatchingResults;
 import com.tj.matchingengine.repository.MatchingResultOutboxRepository;
 import com.tj.messaging.MatchingResultMessageCodec;
+import com.tj.messaging.CancellationResultMessageCodec;
+import com.tj.common.event.TradingMessages;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -19,6 +21,7 @@ public class MatchingResultOutboxPublisher {
     private final MatchingResultPublicationCoordinator coordinator;
     private final MatchingResultProducerFactory producers;
     private final MatchingResultMessageCodec codec = new MatchingResultMessageCodec();
+    private final CancellationResultMessageCodec cancellationCodec = new CancellationResultMessageCodec();
     private final int maximumPayloadBytes;
 
     public MatchingResultOutboxPublisher(MatchingResultOutboxRepository repository,
@@ -96,16 +99,31 @@ public class MatchingResultOutboxPublisher {
     }
 
     private String verifiedPayload(MatchingResultPublication.Event event, String symbol, long sequence) {
-        var batch = codec.decodeBatch(event.payload());
-
-        if (event.publishedAt() != null || event.schemaVersion() != MatchingResults.SCHEMA_VERSION
-                || !event.eventId().equals(batch.eventId()) || !event.commandEventId().equals(batch.commandEventId())
-                || !symbol.equals(event.symbol()) || !symbol.equals(batch.symbol())
-                || event.sequence() != sequence || batch.sequence() != sequence || event.createdAt() == null) {
-            throw new IllegalStateException("Matching result integrity check failed");
+        TradingMessages.Envelope<?> message;
+        java.util.UUID commandEventId;
+        String json;
+        switch (event.eventType()) {
+            case MatchingResults.MATCHING_COMPLETED -> {
+                var batch = codec.decodeBatch(event.payload());
+                commandEventId = batch.commandEventId();
+                message = codec.envelope(batch, event.createdAt());
+                json = codec.encode(codec.envelope(batch, event.createdAt()));
+            }
+            case MatchingResults.CANCELLATION_COMPLETED -> {
+                var result = cancellationCodec.decodeResult(event.payload());
+                commandEventId = result.commandEventId();
+                message = cancellationCodec.envelope(result, event.createdAt());
+                json = cancellationCodec.encode(cancellationCodec.envelope(result, event.createdAt()));
+            }
+            default -> throw new IllegalStateException("Unsupported matching result type");
         }
 
-        String json = codec.encode(codec.envelope(batch, event.createdAt()));
+        if (event.publishedAt() != null || event.schemaVersion() != MatchingResults.SCHEMA_VERSION
+                || !event.eventId().equals(message.eventId()) || !event.commandEventId().equals(commandEventId)
+                || !symbol.equals(event.symbol()) || !symbol.equals(message.aggregateKey())
+                || event.sequence() != sequence || message.sequence() != sequence || event.createdAt() == null) {
+            throw new IllegalStateException("Matching result integrity check failed");
+        }
 
         if (json.getBytes(StandardCharsets.UTF_8).length > maximumPayloadBytes) {
             throw new IllegalStateException("Matching result exceeds the configured payload size limit");

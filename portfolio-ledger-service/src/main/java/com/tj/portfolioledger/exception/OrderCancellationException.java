@@ -5,7 +5,7 @@ import lombok.Getter;
 
 @Getter
 public class OrderCancellationException extends RuntimeException {
-    public enum Reason { NOT_FOUND, IDEMPOTENCY_CONFLICT, REQUEST_REJECTED }
+    public enum Reason { NOT_FOUND, IDEMPOTENCY_CONFLICT, REQUEST_REJECTED, NOT_ENABLED }
 
     private final Reason reason;
     private final CancellationResponse result;

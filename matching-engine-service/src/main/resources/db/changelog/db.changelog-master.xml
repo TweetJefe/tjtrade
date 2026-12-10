@@ -4,4 +4,5 @@
                    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
     <include file="durable-matching.sql" relativeToChangelogFile="true"/>
     <include file="matching-result-publication.sql" relativeToChangelogFile="true"/>
+    <include file="matching-cancellation.sql" relativeToChangelogFile="true"/>
 </databaseChangeLog>

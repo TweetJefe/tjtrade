@@ -49,14 +49,14 @@ public class MatchingResultOutboxRepository {
 
     public Optional<MatchingResultPublication.Event> findSequence(String symbol, long sequence) {
         return jdbc.query("""
-                select event_id, command_event_id, symbol, sequence, schema_version, payload::text, created_at, published_at
+                select event_id, command_event_id, symbol, sequence, schema_version, event_type, payload::text, created_at, published_at
                 from matching_result_outbox where symbol = ? and sequence = ?
                 """, (result, row) -> {
                     var publishedAt = result.getObject("published_at", OffsetDateTime.class);
 
                     return new MatchingResultPublication.Event(result.getObject("event_id", UUID.class),
                             result.getObject("command_event_id", UUID.class), result.getString("symbol"),
-                            result.getLong("sequence"), result.getInt("schema_version"), result.getString("payload"),
+                            result.getLong("sequence"), result.getInt("schema_version"), result.getString("event_type"), result.getString("payload"),
                             result.getObject("created_at", OffsetDateTime.class).toInstant(),
                             publishedAt == null ? null : publishedAt.toInstant());
                 }, symbol, sequence)

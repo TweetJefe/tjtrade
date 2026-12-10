@@ -128,6 +128,7 @@ class PlatformIT {
         if (module.equals("portfolio-ledger-service")) {
             command.add("--spring.grpc.client.channel.user-service.target=static://localhost:" + userGrpc);
             command.add("--tjtrade.wallet.simulator-enabled=true");
+            command.add("--tjtrade.cancellation.enabled=true");
         }
         if (module.equals("order-risk-service")) {
             command.add("--spring.profiles.active=tls");
@@ -246,12 +247,19 @@ class PlatformIT {
 
     @Test
     void migrationsAreRepeatableAndCreatePostgresTypes() throws Exception {
+        int appliedBeforeReplay;
+        try (var connection = databaseConnection(); var statement = connection.createStatement();
+             var result = statement.executeQuery("select count(*) from databasechangelog")) {
+            assertTrue(result.next());
+            appliedBeforeReplay = result.getInt(1);
+            assertTrue(appliedBeforeReplay > 0);
+        }
         migrate("user-service");
         migrate("portfolio-ledger-service");
         migrate("matching-engine-service");
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
-            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(19, result.getInt(1)); }
+            try (var result = statement.executeQuery("select count(*) from databasechangelog")) { assertTrue(result.next()); assertEquals(appliedBeforeReplay, result.getInt(1), "Replaying migrations must not add changesets"); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='id'")) { assertTrue(result.next()); assertEquals("uuid", result.getString(1)); }
             try (var result = statement.executeQuery("select data_type from information_schema.columns where table_name='users' and column_name='created_at'")) { assertTrue(result.next()); assertEquals("timestamp with time zone", result.getString(1)); }
         }
@@ -1122,61 +1130,84 @@ class PlatformIT {
     }
 
     @Test
-    void cancellationRequestUsesJwtOwnerAndPersistsOneIntentWithoutReleasingFunds() throws Exception {
+    void confirmedCancellationReleasesReserveAndDoesNotBlockFollowingLimitOrders() throws Exception {
         UUID userId = createFundedWallet("1000");
         UUID orderId = UUID.randomUUID();
         UUID cancellationId = UUID.randomUUID();
         String token = walletToken(userId.toString(), Instant.now().plusSeconds(600));
-        // A low-price buy cannot cross the existing BTC_USDT test orders at price 100.
-        var admitted = submitOrder(orderCommand(orderId, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\""));
-        assertEquals(200, admitted.statusCode(), admitted.body());
+        assertEquals(200, submitOrder(orderCommand(orderId, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\"")).statusCode());
         awaitMatching(orderId);
         String body = "{\"cancellationId\":\"" + cancellationId + "\"}";
-        var first = cancellationHttp("api-gateway", "POST", orderId, "", token, body, null);
-        assertEquals(202, first.statusCode(), first.body());
-        assertEquals("/api/v1/orders/" + orderId + "/cancellations/" + cancellationId, first.headers().firstValue("Location").orElseThrow());
-        var mapper = tools.jackson.databind.json.JsonMapper.builder().build();
-        assertEquals("REQUESTED", mapper.readTree(first.body()).get("status").asString());
-        var repeated = cancellationHttp("portfolio-ledger-service", "POST", orderId, "", token, body, null);
-        assertEquals(202, repeated.statusCode(), repeated.body());
-        assertEquals(mapper.readTree(first.body()), mapper.readTree(repeated.body()));
-        var read = cancellationHttp("api-gateway", "GET", orderId, "/" + cancellationId, token, null, null);
-        assertEquals(200, read.statusCode(), read.body());
-        assertEquals(mapper.readTree(first.body()), mapper.readTree(read.body()));
-
-        UUID secondId = UUID.randomUUID();
-        String competingBody = "{\"cancellationId\":\"" + secondId + "\"}";
-        var rejected = cancellationHttp("api-gateway", "POST", orderId, "", token, competingBody, null);
-        assertEquals(409, rejected.statusCode(), rejected.body());
-        assertTrue(rejected.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
-        assertEquals("ALREADY_REQUESTED", mapper.readTree(rejected.body()).get("cancellation").get("reason").asString());
-        var replay = cancellationHttp("portfolio-ledger-service", "POST", orderId, "", token, competingBody, null);
-        assertEquals(409, replay.statusCode(), replay.body());
-        assertEquals(mapper.readTree(rejected.body()).get("cancellation"), mapper.readTree(replay.body()).get("cancellation"));
-        var savedRejection = cancellationHttp("api-gateway", "GET", orderId, "/" + secondId, token, null, null);
-        assertEquals(200, savedRejection.statusCode(), savedRejection.body());
-        assertEquals("REJECTED", mapper.readTree(savedRejection.body()).get("status").asString());
-
-        UUID anotherOrder = UUID.randomUUID();
-        assertEquals(200, submitOrder(orderCommand(anotherOrder, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\"")).statusCode());
-        assertEquals(409, cancellationHttp("portfolio-ledger-service", "POST", anotherOrder, "", token, body, null).statusCode());
-        try (var connection = databaseConnection(); var statement = connection.prepareStatement(
-                "select o.status, o.filled_quantity, f.status, f.remaining_amount, w.available, w.locked, "
-                        + "(select count(*) from order_cancellation c where c.order_id=o.id) "
-                        + "from orders o join fund_reservation f on f.order_id=o.id "
-                        + "join wallet_balances w on w.user_id=o.user_id and w.currency='USDT' where o.id=?")) {
-            statement.setObject(1, orderId);
-            try (var rows = statement.executeQuery()) {
-                assertTrue(rows.next());
-                assertEquals("NEW", rows.getString(1));
-                assertEquals(0, BigDecimal.ZERO.compareTo(rows.getBigDecimal(2)));
-                assertEquals("ACTIVE", rows.getString(3));
-                assertEquals(0, BigDecimal.ONE.compareTo(rows.getBigDecimal(4)));
-                assertEquals(0, new BigDecimal("998").compareTo(rows.getBigDecimal(5)));
-                assertEquals(0, new BigDecimal("2").compareTo(rows.getBigDecimal(6)));
-                assertEquals(2, rows.getInt(7));
+        var response = cancellationHttp("api-gateway", "POST", orderId, "", token, body, null);
+        assertEquals(202,response.statusCode(),response.body());
+        awaitCancellation(orderId,cancellationId,token,"CANCELLED");
+        var repeated=cancellationHttp("portfolio-ledger-service","POST",orderId,"",token,body,null);
+        assertEquals(202,repeated.statusCode(),repeated.body());
+        UUID following = UUID.randomUUID();
+        assertEquals(200, submitOrder(orderCommand(following, userId, "BUY", "1").replace("\"price\":\"100\"", "\"price\":\"1\"")).statusCode());
+        awaitMatching(following);
+        try (var connection = databaseConnection()) {
+            try (var statement=connection.prepareStatement("select count(*) from outbox_event where correlation_id=?")) {
+                statement.setObject(1,cancellationId);
+                try(var rows=statement.executeQuery()){assertTrue(rows.next());assertEquals(1,rows.getInt(1));}
+            }
+            try (var statement = connection.prepareStatement("select available,locked from wallet_balances where user_id=? and currency='USDT'")) {
+                statement.setObject(1,userId);
+                try (var rows=statement.executeQuery()) {
+                    assertTrue(rows.next());
+                    assertEquals(0,new BigDecimal("999").compareTo(rows.getBigDecimal(1)));
+                    assertEquals(0,BigDecimal.ONE.compareTo(rows.getBigDecimal(2)));
+                }
             }
         }
+    }
+
+    @Test
+    void partialExecutionIsSettledBeforeConfirmedCancellationReleasesTheRemainder() throws Exception {
+        UUID buyer=createFundedWallet("1000");
+        UUID seller=createUser();
+        try(var connection=databaseConnection();var statement=connection.prepareStatement(
+                "insert into wallet_balances(user_id,currency,available,locked) values (?,'ETH',1,0)")) {
+            statement.setObject(1,seller);statement.executeUpdate();
+        }
+        UUID buy=UUID.randomUUID();
+        String buyCommand=orderCommand(buy,buyer,"BUY","3").replace("BTC_USDT","ETH_USDT");
+        assertEquals(200,submitOrder(buyCommand).statusCode());
+        awaitMatching(buy);
+        UUID sell=UUID.randomUUID();
+        String sellCommand=orderCommand(sell,seller,"SELL","1").replace("BTC_USDT","ETH_USDT");
+        assertEquals(200,submitOrder(sellCommand).statusCode());
+        awaitMatching(sell);
+        UUID cancellationId=UUID.randomUUID();
+        String token=walletToken(buyer.toString(),Instant.now().plusSeconds(600));
+        var requested=cancellationHttp("api-gateway","POST",buy,"",token,"{\"cancellationId\":\""+cancellationId+"\"}",null);
+        assertEquals(202,requested.statusCode(),requested.body());
+        awaitCancellation(buy,cancellationId,token,"CANCELLED");
+        try(var connection=databaseConnection();var statement=connection.prepareStatement(
+                "select o.status,o.filled_quantity,r.status,r.remaining_amount,w.available,w.locked "
+                +"from orders o join fund_reservation r on r.order_id=o.id join wallet_balances w "
+                +"on w.user_id=o.user_id and w.currency='USDT' where o.id=?")) {
+            statement.setObject(1,buy);
+            try(var rows=statement.executeQuery()) {
+                assertTrue(rows.next());assertEquals("CANCELLED",rows.getString(1));
+                assertEquals(0,BigDecimal.ONE.compareTo(rows.getBigDecimal(2)));
+                assertEquals("RELEASED",rows.getString(3));assertEquals(0,rows.getBigDecimal(4).signum());
+                assertEquals(0,new BigDecimal("900").compareTo(rows.getBigDecimal(5)));assertEquals(0,rows.getBigDecimal(6).signum());
+            }
+        }
+        var repeated=cancellationHttp("api-gateway","POST",buy,"",token,"{\"cancellationId\":\""+cancellationId+"\"}",null);
+        assertEquals(202,repeated.statusCode(),repeated.body());
+    }
+
+    private static void awaitCancellation(UUID orderId,UUID cancellationId,String token,String status) throws Exception {
+        var mapper=tools.jackson.databind.json.JsonMapper.builder().build();
+        Instant limit=Instant.now().plusSeconds(30);
+        while(Instant.now().isBefore(limit)) {
+            var response=cancellationHttp("api-gateway","GET",orderId,"/"+cancellationId,token,null,null);
+            if(response.statusCode()==200 && status.equals(mapper.readTree(response.body()).get("status").asString())) return;
+            Thread.sleep(100);
+        }
+        fail("Cancellation did not reach ledger settlement: "+cancellationId);
     }
 
     @Test
@@ -1207,7 +1238,9 @@ class PlatformIT {
         }
 
         assertEquals(202, cancellationHttp("api-gateway", "POST", orderId, "", ownerToken, body, null).statusCode());
+        awaitCancellation(orderId,cancellationId,ownerToken,"CANCELLED");
         for (String module : List.of("api-gateway", "portfolio-ledger-service")) {
+            assertEquals(200, cancellationHttp(module, "GET", orderId, "/" + cancellationId, ownerToken, null, null).statusCode());
             assertEquals(404, cancellationHttp(module, "GET", orderId, "/" + cancellationId, otherToken, null, owner.toString()).statusCode());
             assertEquals(404, cancellationHttp(module, "GET", orderId, "/" + UUID.randomUUID(), ownerToken, null, null).statusCode());
         }

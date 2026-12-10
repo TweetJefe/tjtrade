@@ -17,9 +17,14 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 public class OrderCancellationExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(OrderCancellationException.class)
     ResponseEntity<ProblemDetail> cancellationFailure(OrderCancellationException exception) {
-        HttpStatus status = exception.getReason() == OrderCancellationException.Reason.NOT_FOUND ? HttpStatus.NOT_FOUND : HttpStatus.CONFLICT;
+        HttpStatus status = switch (exception.getReason()) {
+            case NOT_FOUND -> HttpStatus.NOT_FOUND;
+            case NOT_ENABLED -> HttpStatus.SERVICE_UNAVAILABLE;
+            default -> HttpStatus.CONFLICT;
+        };
         String detail = switch (exception.getReason()) {
             case NOT_FOUND -> "Owned order or cancellation request was not found";
+            case NOT_ENABLED -> "Cancellation processing is not enabled";
             case IDEMPOTENCY_CONFLICT -> "Cancellation identity was already used for another order";
             case REQUEST_REJECTED -> "Cancellation request was rejected: " + exception.getResult().reason();
         };

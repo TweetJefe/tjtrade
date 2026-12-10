@@ -4,6 +4,9 @@ import com.tj.common.enums.OrderSide;
 import com.tj.common.enums.OrderType;
 import com.tj.common.event.MatchingResults;
 import com.tj.common.event.OrderPlacedEvent;
+import com.tj.common.event.OrderCancellationRequested;
+import com.tj.messaging.OrderCancellationMessageCodec;
+import com.tj.messaging.CancellationResultMessageCodec;
 import com.tj.common.event.TradingMessages;
 import com.tj.matchingengine.repository.MatchingRepository;
 import com.tj.matchingengine.repository.MatchingResultOutboxRepository;
@@ -120,6 +123,11 @@ class MatchingResultOutboxPublisherIT {
         jdbc.update("insert into matching_result_outbox (event_id, command_event_id, symbol, sequence, payload) values (?, ?, ?, 1, ?::jsonb)",
                 legacyEventId, commandEventId, LEGACY, legacyPayload);
         legacyPayload = jdbc.queryForObject("select payload::text from matching_result_outbox where event_id = ?", String.class, legacyEventId);
+        UUID legacyOrder = CODEC.decodeBatch(legacyPayload).orderId();
+        jdbc.update("insert into matching_order(order_id,user_id,symbol,side,price,quantity,remaining_quantity,accepted_sequence,created_at) "
+                + "values (?,? ,?,'BUY',100,1,1,1,current_timestamp)", legacyOrder, UUID.randomUUID(), LEGACY);
+        jdbc.update("insert into matching_inbox(consumer,event_id,payload_hash,symbol,sequence,order_id) values (?,? ,?,? ,1,?)",
+                MatchingRepository.CONSUMER, commandEventId, "0".repeat(64), LEGACY, legacyOrder);
         migrate(0);
         migrate(0);
         context = new AnnotationConfigApplicationContext();
@@ -158,6 +166,9 @@ class MatchingResultOutboxPublisherIT {
     @Test
     void migrationBackfillsZeroAndPublishesExistingResultsWithoutRewritingThem() throws Exception {
         assertEquals(0L, position(LEGACY));
+        assertEquals("MatchingCompleted", jdbc.queryForObject("select event_type from matching_result_outbox where event_id=?", String.class, legacyEventId));
+        assertEquals("OrderPlaced", jdbc.queryForObject("select command_type from matching_inbox where symbol=?", String.class, LEGACY));
+        assertEquals(0, jdbc.queryForObject("select cancelled_quantity from matching_order where symbol=?", BigDecimal.class, LEGACY).signum());
         assertEquals(legacyPayload, jdbc.queryForObject("select payload::text from matching_result_outbox where event_id = ?", String.class, legacyEventId));
         assertTrue(publisher.publishNext(LEGACY));
         assertEquals(legacyEventId, CODEC.decode(LEGACY, values(LEGACY, 1).getFirst()).eventId());
@@ -359,6 +370,94 @@ class MatchingResultOutboxPublisherIT {
         assertEquals(List.of(1L, 2L), values(symbol, 2).stream().map(json -> CODEC.decode(json).sequence()).toList());
     }
 
+    @Test
+    void successfulAndRejectedCancellationsShareTheResultSequenceWithPlacements() throws Exception {
+        String symbol = symbol();
+        var order = append(symbol, 1, OrderSide.BUY, "2");
+        var success = cancel(symbol, 2, order);
+        var rejected = cancel(symbol, 3, order);
+        append(symbol, 4, OrderSide.SELL, "1");
+        for (int i=0; i<4; i++) assertTrue(publisher.publishNext(symbol));
+        assertFalse(publisher.publishNext(symbol));
+        var messages = values(symbol, 4);
+        var codec = new CancellationResultMessageCodec();
+        var firstCancel = codec.decode(symbol, messages.get(1));
+        var secondCancel = codec.decode(symbol, messages.get(2));
+        assertEquals(List.of(1L,2L,3L,4L), List.of(CODEC.decode(messages.get(0)).sequence(),
+                firstCancel.sequence(), secondCancel.sequence(), CODEC.decode(messages.get(3)).sequence()));
+        assertEquals(success.correlationId(), firstCancel.correlationId());
+        assertEquals(success.eventId(), firstCancel.payload().commandEventId());
+        assertEquals(order.correlationId(), firstCancel.payload().orderId());
+        assertEquals(MatchingResults.CancellationOutcome.CANCELLED, firstCancel.payload().outcome());
+        assertEquals(0, new BigDecimal("2").compareTo(firstCancel.payload().cancelledQuantity()));
+        assertEquals(rejected.correlationId(), secondCancel.correlationId());
+        assertEquals(MatchingResults.CancellationOutcome.REJECTED, secondCancel.payload().outcome());
+        assertEquals(MatchingResults.CancellationReason.ORDER_CANCELLED, secondCancel.payload().reason());
+        assertTrue(CODEC.decode(messages.get(3)).payload().fills().isEmpty());
+        assertEquals(4L, position(symbol));
+    }
+
+    @Test
+    void filledOrderRejectionIsPublishedAndSqlFailureReplaysItBeforeLaterResults() throws Exception {
+        String symbol = symbol();
+        var order = append(symbol, 1, OrderSide.BUY, "1");
+        append(symbol, 2, OrderSide.SELL, "1");
+        var cancel = cancel(symbol, 3, order);
+        append(symbol, 4, OrderSide.BUY, "1");
+        assertTrue(publisher.publishNext(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        jdbc.execute("alter table matching_result_outbox add constraint forced_cancel_receipt_failure check (event_id <> '"
+                + MatchingResultIds.eventId(cancel.eventId()) + "' or published_at is null)");
+        try {
+            assertThrows(Exception.class, () -> publisher.publishNext(symbol));
+            assertEquals(2L, position(symbol));
+            var rejected = new CancellationResultMessageCodec().decode(symbol, values(symbol,3).get(2));
+            assertEquals(MatchingResults.CancellationOutcome.REJECTED, rejected.payload().outcome());
+            assertEquals(MatchingResults.CancellationReason.ORDER_FILLED, rejected.payload().reason());
+            assertEquals(2, publishedCount(symbol));
+        } finally { jdbc.execute("alter table matching_result_outbox drop constraint forced_cancel_receipt_failure"); }
+        var restarted = replacement(context.getBean(MatchingResultProducerFactory.class), 524288);
+        assertTrue(restarted.publishNext(symbol));
+        assertTrue(restarted.publishNext(symbol));
+        var messages = values(symbol,5);
+        assertEquals(messages.get(2), messages.get(3));
+        assertEquals(4L, CODEC.decode(messages.get(4)).sequence());
+        assertEquals(4L, position(symbol));
+    }
+
+    @Test
+    void cancellationResultSurvivesKafkaFailureAndCorruptOutcomesCannotBeSkipped() throws Exception {
+        String symbol = symbol();
+        var order = append(symbol, 1, OrderSide.BUY, "1");
+        cancel(symbol, 2, order);
+        append(symbol, 3, OrderSide.SELL, "1");
+        assertTrue(publisher.publishNext(symbol));
+        var failing = replacement(new MatchingResultProducerFactory(Map.of("bootstrap.servers", "127.0.0.1:1"), "publisher-it"), 524288);
+        assertThrows(Exception.class, () -> failing.publishNext(symbol));
+        assertEquals(1L, position(symbol));
+        String saved = jdbc.queryForObject("select payload::text from matching_result_outbox where symbol=? and sequence=2", String.class, symbol);
+        jdbc.update("update matching_result_outbox set payload=jsonb_set(payload,'{cancelledQuantity}','0'::jsonb) where symbol=? and sequence=2",symbol);
+        assertThrows(IllegalArgumentException.class, () -> publisher.publishNext(symbol));
+        assertEquals(1L, position(symbol));
+        jdbc.update("update matching_result_outbox set payload=?::jsonb where symbol=? and sequence=2",saved,symbol);
+        assertTrue(publisher.publishNext(symbol));
+        assertTrue(publisher.publishNext(symbol));
+        assertEquals(MatchingResults.CancellationOutcome.CANCELLED,
+                new CancellationResultMessageCodec().decode(symbol,values(symbol,3).get(1)).payload().outcome());
+        assertEquals(3L, position(symbol));
+    }
+
+    private static TradingMessages.Envelope<OrderCancellationRequested> cancel(String symbol, long sequence,
+            TradingMessages.Envelope<OrderPlacedEvent> order) {
+        UUID cancellationId=UUID.randomUUID();
+        Instant time=Instant.parse("2026-12-10T12:01:00Z");
+        var command=new TradingMessages.Envelope<>(UUID.randomUUID(),TradingMessages.ORDER_CANCELLATION_REQUESTED,1,
+                TradingMessages.MATCHING_COMMANDS,symbol,sequence,cancellationId,time,
+                new OrderCancellationRequested(cancellationId,order.correlationId(),order.payload().userId(),symbol,time));
+        assertTrue(matching.apply(symbol,new OrderCancellationMessageCodec().encode(command)));
+        return command;
+    }
+
     private static void migrate(int count) throws Exception {
         try (var connection = source.getConnection();
              var resources = new DirectoryResourceAccessor(ROOT.resolve("matching-engine-service/src/main/resources"))) {
@@ -385,7 +484,7 @@ class MatchingResultOutboxPublisherIT {
         return new HashMap<>(Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()));
     }
 
-    private static void append(String symbol, long sequence, OrderSide side, String quantity) {
+    private static TradingMessages.Envelope<OrderPlacedEvent> append(String symbol, long sequence, OrderSide side, String quantity) {
         UUID orderId = UUID.randomUUID();
         Instant now = Instant.parse("2026-12-08T12:00:00Z");
         var message = new TradingMessages.Envelope<>(UUID.randomUUID(), TradingMessages.ORDER_PLACED, 1,
@@ -393,6 +492,7 @@ class MatchingResultOutboxPublisherIT {
                 new OrderPlacedEvent(orderId, UUID.randomUUID(), symbol, side, OrderType.LIMIT,
                         new BigDecimal("100"), new BigDecimal(quantity), now));
         assertTrue(matching.apply(symbol, new OrderPlacedMessageCodec().encode(message)));
+        return message;
     }
 
     private static long position(String symbol) {

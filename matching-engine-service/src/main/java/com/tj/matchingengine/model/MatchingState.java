@@ -27,7 +27,12 @@ public final class MatchingState {
             String hash,
             String symbol,
             long sequence,
-            UUID orderId
+            UUID orderId,
+            String commandType,
+            UUID cancellationId
     ) {
+    }
+
+    public record CancellationTarget(UUID orderId, UUID userId, BigDecimal remainingQuantity, BigDecimal cancelledQuantity) {
     }
 }

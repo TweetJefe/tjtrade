@@ -13,7 +13,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -25,8 +25,7 @@ import java.util.UUID;
 
 @RestController
 @RequestMapping(value = "/api/v1/orders/{orderId}/cancellations", produces = MediaType.APPLICATION_JSON_VALUE)
-@RequiredArgsConstructor
-@Tag(name = "Order cancellation requests", description = "Durable cancellation intent only; matching confirmation and release of funds are not implemented yet")
+@Tag(name = "Order cancellation requests", description = "Authenticated cancellation requests with matching confirmation and atomic reserve release")
 @SecurityRequirement(name = "walletBearer")
 @ApiResponses({
         @ApiResponse(responseCode = "400", description = "Invalid identity or request body", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
@@ -34,19 +33,29 @@ import java.util.UUID;
         @ApiResponse(responseCode = "404", description = "Owned order or cancellation request was not found", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "409", description = "Identity conflict or persisted business rejection", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
         @ApiResponse(responseCode = "500", description = "Unexpected cancellation request failure", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class))),
-        @ApiResponse(responseCode = "503", description = "Storage is unavailable", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
+        @ApiResponse(responseCode = "503", description = "Cancellation processing is disabled or storage is unavailable", content = @Content(mediaType = "application/problem+json", schema = @Schema(implementation = ProblemDetail.class)))
 })
 public class OrderCancellationController {
     private final OrderCancellationService service;
+    private final boolean enabled;
+
+    public OrderCancellationController(OrderCancellationService service,
+            @Value("${tjtrade.cancellation.enabled:false}") boolean enabled) {
+        this.service = service;
+        this.enabled = enabled;
+    }
 
     @PostMapping(consumes = MediaType.APPLICATION_JSON_VALUE)
     @Operation(operationId = "requestOrderCancellation", summary = "Record an idempotent cancellation request", description = "Owner comes from verified JWT. REQUESTED does not cancel the order or release funds. Retry the same cancellationId to retrieve the original outcome.")
-    @ApiResponse(responseCode = "202", description = "Intent recorded; cancellation execution is pending implementation", content = @Content(schema = @Schema(implementation = CancellationResponse.class)))
+    @ApiResponse(responseCode = "202", description = "Request recorded; read its status for confirmation of cancellation settlement", content = @Content(schema = @Schema(implementation = CancellationResponse.class)))
     @io.swagger.v3.oas.annotations.parameters.RequestBody(required = true, description = "Client-generated identity for this cancellation intent; owner is taken from JWT", content = @Content(schema = @Schema(implementation = CancelOrderRequest.class)))
     public ResponseEntity<CancellationResponse> request(
             @Parameter(description = "Owned order identity", required = true) @PathVariable UUID orderId,
             @Parameter(hidden = true) @AuthenticationPrincipal Jwt jwt,
             @Valid @RequestBody CancelOrderRequest request) {
+        if (!enabled) {
+            throw new OrderCancellationException(OrderCancellationException.Reason.NOT_ENABLED);
+        }
         var result = service.request(UUID.fromString(jwt.getSubject()), orderId, request.cancellationId());
 
         // Reject after the service transaction has committed so retry preserves the original rejection.

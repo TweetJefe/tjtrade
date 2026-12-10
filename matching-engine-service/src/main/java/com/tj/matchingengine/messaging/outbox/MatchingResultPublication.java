@@ -20,6 +20,7 @@ public final class MatchingResultPublication {
             String symbol,
             long sequence,
             int schemaVersion,
+            String eventType,
             String payload,
             Instant createdAt,
             Instant publishedAt
